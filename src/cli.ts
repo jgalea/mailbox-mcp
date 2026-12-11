@@ -1,10 +1,11 @@
-import { closeSync, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { AccountManager, type AccountConfig } from "./accounts.js";
 import { createProvider } from "./provider-factory.js";
 import { loadAttachments } from "./security/attachment-loader.js";
 import { checkOutgoing } from "./security/send-guard.js";
 import { redactTokens, stripInvisibleChars } from "./security/sanitize.js";
 import { recordSend } from "./sendlog.js";
+import { applyLabelChange } from "./label-ops.js";
 import { extractAddress } from "./providers/headers.js";
 import { allRecipients, isExpired, listPending, readPendingWithDigest, removePending, type PendingSend } from "./pending.js";
 import type { Attachment, MailProvider } from "./providers/interface.js";
@@ -24,6 +25,7 @@ export interface CliDeps {
   getProvider?: (alias: string, config: AccountConfig, configDir: string) => Promise<MailProvider>;
   print?: (line: string) => void;
   now?: () => number;
+  readStdin?: () => string;
 }
 
 const USAGE = [
@@ -33,6 +35,10 @@ const USAGE = [
   "  mailbox-mcp show <id>       print one pending send in full",
   "  mailbox-mcp approve <id>    send it, after you confirm at the terminal",
   "  mailbox-mcp reject <id>     drop it without sending",
+  "  mailbox-mcp search <account> <query> [--max N]",
+  "                              print matching messages as a JSON array (exit 3 when N is reached)",
+  "  mailbox-mcp modify <account> [--add L1,L2] [--remove L3,L4]",
+  "                              change labels on the message ids read from stdin, one per line",
 ].join("\n");
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -154,6 +160,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     }
     return approve(found.spec, found.digest, deps, print, now);
   }
+
+  if (command === "search") return searchCommand(argv.slice(1), deps, print);
+  if (command === "modify") return modifyCommand(argv.slice(1), deps, print);
 
   if (command === "help" || command === "--help" || command === "-h") {
     print(USAGE);
@@ -295,4 +304,95 @@ function dispatch(spec: PendingSend, provider: MailProvider, attachments: Attach
     case "sendDraft":
       return provider.sendDraft(spec.action.draftId);
   }
+}
+
+const MAX_MODIFY_IDS = 5000;
+
+function parseFlags(args: string[]): { positional: string[]; flags: Map<string, string> } {
+  const positional: string[] = [];
+  const flags = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    if (args[i].startsWith("--")) flags.set(args[i], args[++i] ?? "");
+    else positional.push(args[i]);
+  }
+  return { positional, flags };
+}
+
+const splitLabels = (value: string | undefined): string[] => (value ?? "").split(",").map((l) => l.trim()).filter(Boolean);
+
+async function searchCommand(args: string[], deps: CliDeps, print: (line: string) => void): Promise<number> {
+  const { positional: [alias, query], flags } = parseFlags(args);
+  if (!alias || query === undefined) {
+    print(`search needs an account and a query.\n${USAGE}`);
+    return 2;
+  }
+  const max = flags.has("--max") ? Number(flags.get("--max")) : 500;
+  if (!Number.isInteger(max) || max < 1) {
+    print("--max must be a positive integer.");
+    return 2;
+  }
+  const manager = new AccountManager();
+  let config: AccountConfig;
+  try {
+    config = manager.getAccount(alias);
+  } catch (err) {
+    print((err as Error).message);
+    return 1;
+  }
+  const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());
+  const found = await provider.searchMessages(query, max);
+  print(JSON.stringify(found.map((m) => ({ id: m.id, threadId: m.threadId, date: m.date, from: m.from, subject: m.subject, labels: m.labels }))));
+  return found.length >= max ? 3 : 0;
+}
+
+async function modifyCommand(args: string[], deps: CliDeps, print: (line: string) => void): Promise<number> {
+  const { positional: [alias], flags } = parseFlags(args);
+  if (!alias) {
+    print(`modify needs an account.\n${USAGE}`);
+    return 2;
+  }
+  const add = splitLabels(flags.get("--add"));
+  const remove = splitLabels(flags.get("--remove"));
+  if (add.length === 0 && remove.length === 0) {
+    print("Refused: give --add and/or --remove.");
+    return 1;
+  }
+  const ids = (deps.readStdin ?? (() => readFileSync(0, "utf-8")))().split("\n").map((l) => l.trim()).filter(Boolean);
+  if (ids.length === 0) {
+    print("Refused: no message ids on stdin.");
+    return 1;
+  }
+  if (ids.length > MAX_MODIFY_IDS) {
+    print(`Refused: ${ids.length} ids is more than the ${MAX_MODIFY_IDS} limit.`);
+    return 1;
+  }
+  const manager = new AccountManager();
+  let config: AccountConfig;
+  try {
+    config = manager.getAccount(alias);
+  } catch (err) {
+    print((err as Error).message);
+    return 1;
+  }
+  if (config.readOnly) {
+    print(`Refused: account "${alias}" is configured read-only.`);
+    return 1;
+  }
+  if (config.draftsOnly) {
+    print(`Refused: account "${alias}" is configured draftsOnly.`);
+    return 1;
+  }
+  const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());
+  if (add.length > 0) {
+    const known = new Set((await provider.listLabels()).flatMap((l) => [l.id.toLowerCase(), l.name.toLowerCase()]));
+    for (const name of add) {
+      if (!known.has(name.toLowerCase())) {
+        await provider.createLabel(name);
+        known.add(name.toLowerCase());
+      }
+    }
+  }
+  const tx = await applyLabelChange(provider, alias, ids, add, remove, "cli_modify");
+  print(JSON.stringify({ tx: tx.id, count: ids.length }));
+  return 0;
 }

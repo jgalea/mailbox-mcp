@@ -57,10 +57,13 @@ import "./tools/actions.js";
 import "./tools/export.js";
 
 // With no arguments this is the stdio MCP server. Any argument is a CLI
-// command (pending / show / approve / reject), run and done.
+// command (pending / show / approve / reject / search / modify), run and done.
 if (process.argv.length > 2) {
   const { runCli } = await import("./cli.js");
-  process.exit(await runCli(process.argv.slice(2)));
+  const code = await runCli(process.argv.slice(2));
+  // Piped stdout is async; exiting straight away truncates large JSON output.
+  await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+  process.exit(code);
 }
 
 let profile: ToolProfile = "full";

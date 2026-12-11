@@ -242,6 +242,15 @@ mailbox-mcp approve <id>   # prints the message, asks "Type yes to send", sends 
 mailbox-mcp reject <id>    # drops it
 ```
 
+Two more commands are for scripts. Both print JSON on stdout only.
+
+```
+mailbox-mcp search <account> <query> [--max N]            # JSON array of id, threadId, date, from, subject, labels; exit 3 if N (default 500) was reached
+printf 'id1\nid2\n' | mailbox-mcp modify <account> --add Promos --remove INBOX,UNREAD   # prints {"tx":"...","count":2}
+```
+
+`modify` creates missing `--add` labels, refuses on an empty or oversized (over 5000) id list, without `--add`/`--remove`, and on `readOnly` or `draftsOnly` accounts. Each change is logged, so `undo_bulk_op` can reverse it by the printed `tx`.
+
 If you installed with `npx`, run `npx mailbox-mcp pending` and so on. The config directory is the same one the server uses (`MAILBOX_MCP_CONFIG_DIR`, default `~/.mailbox-mcp`), so set it the same way if you changed it.
 
 `approve` reads the confirmation from `/dev/tty`, never stdin, and refuses with a clear error when it cannot open it. That is what stops an agent with shell access from approving its own sends: its shell has no controlling terminal. What it prints is what it sends: the entry is read once into memory through a descriptor that refuses symlinks, and the file's hash is checked again right before sending. A message containing terminal escapes, bidirectional overrides or zero-width characters, which could make the screen show something other than what goes out, is refused outright. At approval time it re-runs the allowlist and daily cap against the current `accounts.json`, reloads every attachment from the path recorded at queue time and refuses if the file is gone or its size changed, records the send in `sends.jsonl` like any other, and deletes the pending file. Entries older than 7 days are refused; reject them to clean up. The pending directory is created `0700` and files `0600`.
