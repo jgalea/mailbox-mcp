@@ -181,9 +181,7 @@ export class GmailProvider implements MailProvider {
   }
 
   async searchMessages(query: string, maxResults: number = 20, folder?: string): Promise<EmailSummary[]> {
-    const q = folder ? `label:${folder} ${query}`.trim() : query;
-    const res = await this.gmail.users.messages.list({ userId: "me", q, maxResults });
-    const messages = res.data.messages ?? [];
+    const messages = (await this.findMessageIds(query, folder, maxResults)).map((id) => ({ id }));
     // Fetch metadata with bounded concurrency. Sequential per-message gets caused
     // search_emails to exceed Claude Code's MCP request timeout on large pages
     // (500 messages × ~50ms = ~25s) and the client closed the transport silently.

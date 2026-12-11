@@ -245,7 +245,7 @@ mailbox-mcp reject <id>    # drops it
 Two more commands are for scripts. Both print JSON on stdout only.
 
 ```
-mailbox-mcp search <account> <query> [--max N]            # JSON array of id, threadId, date, from, subject, labels; exit 3 if N (default 500) was reached
+mailbox-mcp search <account> <query> [--max N]            # JSON array of id, threadId, date, from, subject, snippet, labels; exit 3 if N (default 500) was reached
 printf 'id1\nid2\n' | mailbox-mcp modify <account> --add Promos --remove INBOX,UNREAD   # prints {"tx":"...","count":2}
 ```
 

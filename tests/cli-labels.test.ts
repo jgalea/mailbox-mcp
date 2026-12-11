@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCli } from "../src/cli.js";
 import type { AccountConfig } from "../src/accounts.js";
+import { GmailProvider } from "../src/providers/gmail.js";
 import type { MailProvider } from "../src/providers/interface.js";
 
 let dir: string;
@@ -18,7 +19,7 @@ function run(argv: string[], stdin = "") {
   return runCli(argv, { getProvider: async () => provider, print: (l) => { output.push(l); }, readStdin: () => stdin });
 }
 
-const summary = (id: string) => ({ id, threadId: `t-${id}`, from: "x@example.net", to: [], subject: "s", snippet: "", date: "2026-12-01", labels: ["INBOX"], hasAttachments: false });
+const summary = (id: string) => ({ id, threadId: `t-${id}`, from: "x@example.net", to: [], subject: "s", snippet: "hi", date: "2026-12-01", labels: ["INBOX"], hasAttachments: false });
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "mbx-cli-labels-"));
@@ -47,8 +48,17 @@ describe("mailbox-mcp search", () => {
     expect(output).toHaveLength(1);
     const parsed = JSON.parse(output[0]);
     expect(parsed).toHaveLength(2);
-    expect(parsed[0]).toEqual({ id: "m1", threadId: "t-m1", date: "2026-12-01", from: "x@example.net", subject: "s", labels: ["INBOX"] });
+    expect(parsed[0]).toEqual({ id: "m1", threadId: "t-m1", date: "2026-12-01", from: "x@example.net", subject: "s", snippet: "hi", labels: ["INBOX"] });
     expect(provider.searchMessages).toHaveBeenCalledWith("in:inbox", 500);
+  });
+
+  it("strips bidi, zero-width and control characters from text fields", async () => {
+    vi.mocked(provider.searchMessages).mockResolvedValue([{ ...summary("m1"), subject: "a\u202Eb\u200Bc\u0085d", from: "x\u202E@example.net", snippet: "s\u200B1" }]);
+    await run(["search", "a", "q"]);
+    const [m] = JSON.parse(output[0]);
+    expect(m.subject).toBe("abc?d");
+    expect(m.from).toBe("x@example.net");
+    expect(m.snippet).toBe("s1");
   });
 
   it("exits 3 at the cap", async () => {
@@ -99,5 +109,35 @@ describe("mailbox-mcp modify", () => {
     expect(code).toBe(1);
     expect(provider.batchModifyLabels).not.toHaveBeenCalled();
     expect(provider.createLabel).not.toHaveBeenCalled();
+  });
+});
+
+describe("mailbox-mcp search over paged Gmail results", () => {
+  function pagedGmail() {
+    const ids = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: `g${from + i}` }));
+    const list = vi.fn().mockImplementation(async ({ pageToken, maxResults }: { pageToken?: string; maxResults: number }) =>
+      pageToken ? { data: { messages: ids(500, 120).slice(0, maxResults) } } : { data: { messages: ids(0, 500).slice(0, maxResults), nextPageToken: "p2" } });
+    const get = vi.fn().mockImplementation(async ({ id }: { id: string }) => ({ data: { id, threadId: `t-${id}`, labelIds: ["INBOX"], payload: { headers: [] } } }));
+    return { gmail: { users: { messages: { list, get } } }, list };
+  }
+
+  const runGmail = (argv: string[], gmail: unknown) =>
+    runCli(argv, { getProvider: async () => new GmailProvider(gmail as never), print: (l) => { output.push(l); } });
+
+  it("follows nextPageToken and exits 0 when fewer than --max exist", async () => {
+    const { gmail, list } = pagedGmail();
+    const code = await runGmail(["search", "a", "in:inbox", "--max", "1000"], gmail);
+    expect(code).toBe(0);
+    expect(JSON.parse(output[0])).toHaveLength(620);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.calls[0][0].maxResults).toBe(500);
+  });
+
+  it("stops at --max across pages and exits 3", async () => {
+    const { gmail, list } = pagedGmail();
+    const code = await runGmail(["search", "a", "in:inbox", "--max", "600"], gmail);
+    expect(code).toBe(3);
+    expect(JSON.parse(output[0])).toHaveLength(600);
+    expect(list.mock.calls[1][0].maxResults).toBe(100);
   });
 });

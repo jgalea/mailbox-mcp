@@ -341,7 +341,7 @@ async function searchCommand(args: string[], deps: CliDeps, print: (line: string
   }
   const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());
   const found = await provider.searchMessages(query, max);
-  print(JSON.stringify(found.map((m) => ({ id: m.id, threadId: m.threadId, date: m.date, from: m.from, subject: m.subject, labels: m.labels }))));
+  print(JSON.stringify(found.map((m) => ({ id: m.id, threadId: m.threadId, date: m.date, from: display(m.from), subject: display(m.subject), snippet: display(m.snippet), labels: m.labels }))));
   return found.length >= max ? 3 : 0;
 }
 
