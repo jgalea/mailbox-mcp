@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0 — 2026-12-11
+
+### Added
+- `mailbox-mcp search <account> <query> --ids-only` prints a JSON array of `{id, threadId}` taken straight from Gmail's list pages, with no per-message metadata fetch. Large inboxes drop from minutes to seconds. `--max` and the exit 3 at the cap work as before. Providers without a ref listing fall back to a normal search and map the result.
+
+### Fixed
+- Gmail retries HTTP 400 `failedPrecondition` ("Precondition check failed"), which Gmail returns transiently under load, with the same backoff as quota errors.
+- Gmail list pages are retried on quota errors too, not just per-message fetches.
+
 ## 0.14.0 — 2026-12-11
 
 ### Added

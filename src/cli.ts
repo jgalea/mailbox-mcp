@@ -36,8 +36,9 @@ const USAGE = [
   "  mailbox-mcp show <id>       print one pending send in full",
   "  mailbox-mcp approve <id>    send it, after you confirm at the terminal",
   "  mailbox-mcp reject <id>     drop it without sending",
-  "  mailbox-mcp search <account> <query> [--max N]",
-  "                              print matching messages as a JSON array (exit 3 when N is reached)",
+  "  mailbox-mcp search <account> <query> [--max N] [--ids-only]",
+  "                              print matching messages as a JSON array (exit 3 when N is reached);",
+  "                              --ids-only prints just id and threadId, without fetching each message",
   "  mailbox-mcp modify <account> [--add L1,L2] [--remove L3,L4]",
   "                              change labels on the message ids read from stdin, one per line",
 ].join("\n");
@@ -316,11 +317,15 @@ function dispatch(spec: PendingSend, provider: MailProvider, attachments: Attach
 
 const MAX_MODIFY_IDS = 1000;
 
-function parseFlags(args: string[], allowed: string[], maxPositional: number): { positional: string[]; flags: Map<string, string> } | string {
+function parseFlags(args: string[], allowed: string[], maxPositional: number, booleanFlags: string[] = []): { positional: string[]; flags: Map<string, string> } | string {
   const positional: string[] = [];
   const flags = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     if (args[i].startsWith("--")) {
+      if (booleanFlags.includes(args[i])) {
+        flags.set(args[i], "true");
+        continue;
+      }
       if (!allowed.includes(args[i])) return `unknown option ${args[i]}`;
       const value = args[++i];
       if (value === undefined || value.startsWith("--")) return `${args[i - 1]} needs a value`;
@@ -334,7 +339,7 @@ function parseFlags(args: string[], allowed: string[], maxPositional: number): {
 const splitLabels = (value: string | undefined): string[] => (value ?? "").split(",").map((l) => l.trim()).filter(Boolean);
 
 async function searchCommand(args: string[], deps: CliDeps, print: (line: string) => void, printErr: (line: string) => void): Promise<number> {
-  const parsed = parseFlags(args, ["--max"], 2);
+  const parsed = parseFlags(args, ["--max"], 2, ["--ids-only"]);
   if (typeof parsed === "string") {
     printErr(`${parsed}\n${USAGE}`);
     return 2;
@@ -358,6 +363,13 @@ async function searchCommand(args: string[], deps: CliDeps, print: (line: string
     return 1;
   }
   const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());
+  if (flags.has("--ids-only")) {
+    const refs = provider.findMessageRefs
+      ? await provider.findMessageRefs(query, undefined, max)
+      : (await provider.searchMessages(query, max)).map((m) => ({ id: m.id, threadId: m.threadId }));
+    print(JSON.stringify(refs.map((m) => ({ id: m.id, threadId: m.threadId }))));
+    return refs.length >= max ? 3 : 0;
+  }
   const found = await provider.searchMessages(query, max);
   print(JSON.stringify(found.map((m) => ({ id: m.id, threadId: m.threadId, date: m.date, from: display(m.from), subject: display(m.subject), snippet: display(m.snippet), labels: m.labels }))));
   return found.length >= max ? 3 : 0;

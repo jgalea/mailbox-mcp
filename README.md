@@ -246,6 +246,7 @@ Two more commands are for scripts. On success they print JSON on stdout and noth
 
 ```
 mailbox-mcp search <account> <query> [--max N]            # JSON array of id, threadId, date, from, subject, snippet, labels; exit 3 if N (default 500) was reached
+mailbox-mcp search <account> <query> [--max N] --ids-only # JSON array of id, threadId only, straight from the list pages with no per-message fetch; same exit codes
 printf 'id1\nid2\n' | mailbox-mcp modify <account> --add Promos --remove INBOX,UNREAD   # prints {"tx":"...","count":2}
 ```
 

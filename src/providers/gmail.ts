@@ -111,8 +111,12 @@ function isQuotaError(err: unknown): boolean {
   const e = err as { code?: number | string; status?: number; errors?: { reason?: string }[]; response?: { data?: { error?: { errors?: { reason?: string }[] } } } };
   const status = Number(e.status ?? e.code);
   if (status === 429) return true;
-  if (status !== 403) return false;
   const reasons = [...(e.errors ?? []), ...(e.response?.data?.error?.errors ?? [])].map((x) => x.reason);
+  if (status === 400) {
+    // Gmail returns this transiently under load.
+    return reasons.includes("failedPrecondition") || /precondition check failed/i.test((err as Error)?.message ?? "");
+  }
+  if (status !== 403) return false;
   return reasons.some((r) => r === "rateLimitExceeded" || r === "userRateLimitExceeded");
 }
 
@@ -228,23 +232,27 @@ export class GmailProvider implements MailProvider {
   }
 
   async findMessageIds(query: string, folder?: string, maxResults?: number): Promise<string[]> {
+    return (await this.findMessageRefs(query, folder, maxResults)).map((m) => m.id);
+  }
+
+  async findMessageRefs(query: string, folder?: string, maxResults?: number): Promise<{ id: string; threadId?: string }[]> {
     const q = folder ? `label:${folder} ${query}`.trim() : query;
-    const ids: string[] = [];
+    const refs: { id: string; threadId?: string }[] = [];
     let pageToken: string | undefined;
     do {
-      const remaining = maxResults != null ? maxResults - ids.length : undefined;
+      const remaining = maxResults != null ? maxResults - refs.length : undefined;
       if (remaining != null && remaining <= 0) break;
       const pageSize = remaining != null ? Math.min(500, remaining) : 500;
-      const res = await this.gmail.users.messages.list({
+      const res = await this.withQuotaRetry<any>(() => this.gmail.users.messages.list({
         userId: "me", q, maxResults: pageSize, pageToken,
-      });
+      }));
       for (const m of res.data.messages ?? []) {
-        if (m.id) ids.push(m.id);
-        if (maxResults != null && ids.length >= maxResults) return ids;
+        if (m.id) refs.push({ id: m.id, threadId: m.threadId ?? undefined });
+        if (maxResults != null && refs.length >= maxResults) return refs;
       }
       pageToken = res.data.nextPageToken ?? undefined;
     } while (pageToken);
-    return ids;
+    return refs;
   }
 
   async readMessage(messageId: string): Promise<EmailMessage> {

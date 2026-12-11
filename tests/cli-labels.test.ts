@@ -218,3 +218,80 @@ describe("argument validation", () => {
     expect(provider.searchMessages).not.toHaveBeenCalled();
   });
 });
+
+describe("search --ids-only", () => {
+  function pagedGmail() {
+    const ids = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: `g${from + i}`, threadId: `t${from + i}` }));
+    const list = vi.fn().mockImplementation(async ({ pageToken, maxResults }: { pageToken?: string; maxResults: number }) =>
+      pageToken ? { data: { messages: ids(500, 120).slice(0, maxResults) } } : { data: { messages: ids(0, 500).slice(0, maxResults), nextPageToken: "p2" } });
+    const get = vi.fn();
+    return { gmail: { users: { messages: { list, get } } }, list, get };
+  }
+  const runGmail = (argv: string[], gmail: unknown) =>
+    runCli(argv, { getProvider: async () => new GmailProvider(gmail as never), print: (l) => { output.push(l); }, printErr: (l) => { errors.push(l); } });
+
+  it("returns only id and threadId and never fetches metadata", async () => {
+    const { gmail, get } = pagedGmail();
+    const code = await runGmail(["search", "a", "in:inbox", "--max", "3", "--ids-only"], gmail);
+    expect(JSON.parse(output[0])).toEqual([{ id: "g0", threadId: "t0" }, { id: "g1", threadId: "t1" }, { id: "g2", threadId: "t2" }]);
+    expect(code).toBe(3);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("pages across two list calls and exits 0 below the cap", async () => {
+    const { gmail, list, get } = pagedGmail();
+    const code = await runGmail(["search", "a", "in:inbox", "--max", "1000", "--ids-only"], gmail);
+    expect(code).toBe(0);
+    expect(JSON.parse(output[0])).toHaveLength(620);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("exits 3 at the cap across pages", async () => {
+    const { gmail, list } = pagedGmail();
+    const code = await runGmail(["search", "a", "in:inbox", "--ids-only", "--max", "600"], gmail);
+    expect(code).toBe(3);
+    expect(JSON.parse(output[0])).toHaveLength(600);
+    expect(list.mock.calls[1][0].maxResults).toBe(100);
+  });
+
+  it("accepts --ids-only before the positionals and still rejects unknown flags", async () => {
+    const { gmail } = pagedGmail();
+    expect(await runGmail(["search", "--ids-only", "a", "q", "--max", "2"], gmail)).toBe(3);
+    expect(await runGmail(["search", "a", "q", "--ids"], gmail)).toBe(2);
+  });
+
+  it("falls back to searchMessages for providers without findMessageRefs", async () => {
+    const code = await run(["search", "a", "in:inbox", "--ids-only"]);
+    expect(code).toBe(0);
+    expect(JSON.parse(output[0])).toEqual([{ id: "m1", threadId: "t-m1" }, { id: "m2", threadId: "t-m2" }]);
+  });
+});
+
+describe("Gmail retries", () => {
+  const httpError = (status: number, reason?: string, message = "err") => Object.assign(new Error(message), { code: status, errors: reason ? [{ reason }] : [] });
+  const okList = { data: { messages: [{ id: "g1", threadId: "t1" }] } };
+
+  it("retries 400 failedPrecondition twice then succeeds", async () => {
+    const list = vi.fn().mockRejectedValueOnce(httpError(400, "failedPrecondition")).mockRejectedValueOnce(httpError(400, undefined, "Precondition check failed.")).mockResolvedValue(okList);
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const p = new GmailProvider({ users: { messages: { list } } } as never, sleep);
+    expect(await p.findMessageRefs("q")).toEqual([{ id: "g1", threadId: "t1" }]);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a quota error on a list page", async () => {
+    const list = vi.fn().mockRejectedValueOnce(httpError(429)).mockResolvedValue(okList);
+    const p = new GmailProvider({ users: { messages: { list } } } as never, vi.fn().mockResolvedValue(undefined));
+    expect(await p.findMessageIds("q")).toEqual(["g1"]);
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry other 400 errors", async () => {
+    const list = vi.fn().mockRejectedValue(httpError(400, "invalidArgument", "bad"));
+    const p = new GmailProvider({ users: { messages: { list } } } as never, vi.fn().mockResolvedValue(undefined));
+    await expect(p.findMessageIds("q")).rejects.toThrow("bad");
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+});
