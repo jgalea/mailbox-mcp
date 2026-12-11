@@ -24,6 +24,7 @@ export interface CliDeps {
   openTerminal?: () => Terminal;
   getProvider?: (alias: string, config: AccountConfig, configDir: string) => Promise<MailProvider>;
   print?: (line: string) => void;
+  printErr?: (line: string) => void;
   now?: () => number;
   readStdin?: () => string;
 }
@@ -120,6 +121,7 @@ export function formatPending(spec: PendingSend, now: number = Date.now(), full 
 
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
   const print = deps.print ?? ((line: string) => { process.stdout.write(line + "\n"); });
+  const printErr = deps.printErr ?? ((line: string) => { process.stderr.write(line + "\n"); });
   const now = deps.now?.() ?? Date.now();
   const [command, id] = argv;
 
@@ -163,9 +165,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
 
   if (command === "search" || command === "modify") {
     try {
-      return await (command === "search" ? searchCommand : modifyCommand)(argv.slice(1), deps, print);
+      return await (command === "search" ? searchCommand : modifyCommand)(argv.slice(1), deps, print, printErr);
     } catch (err) {
-      print(`${command} failed: ${redactTokens(display(((err as Error).message ?? String(err)).split("\n")[0]))}`);
+      printErr(`${command} failed: ${redactTokens(display(((err as Error).message ?? String(err)).split("\n")[0]))}`);
       return 1;
     }
   }
@@ -312,29 +314,39 @@ function dispatch(spec: PendingSend, provider: MailProvider, attachments: Attach
   }
 }
 
-const MAX_MODIFY_IDS = 5000;
+const MAX_MODIFY_IDS = 1000;
 
-function parseFlags(args: string[]): { positional: string[]; flags: Map<string, string> } {
+function parseFlags(args: string[], allowed: string[], maxPositional: number): { positional: string[]; flags: Map<string, string> } | string {
   const positional: string[] = [];
   const flags = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith("--")) flags.set(args[i], args[++i] ?? "");
-    else positional.push(args[i]);
+    if (args[i].startsWith("--")) {
+      if (!allowed.includes(args[i])) return `unknown option ${args[i]}`;
+      const value = args[++i];
+      if (value === undefined || value.startsWith("--")) return `${args[i - 1]} needs a value`;
+      flags.set(args[i - 1], value);
+    } else positional.push(args[i]);
   }
+  if (positional.length > maxPositional) return `unexpected argument ${positional[maxPositional]}`;
   return { positional, flags };
 }
 
 const splitLabels = (value: string | undefined): string[] => (value ?? "").split(",").map((l) => l.trim()).filter(Boolean);
 
-async function searchCommand(args: string[], deps: CliDeps, print: (line: string) => void): Promise<number> {
-  const { positional: [alias, query], flags } = parseFlags(args);
+async function searchCommand(args: string[], deps: CliDeps, print: (line: string) => void, printErr: (line: string) => void): Promise<number> {
+  const parsed = parseFlags(args, ["--max"], 2);
+  if (typeof parsed === "string") {
+    printErr(`${parsed}\n${USAGE}`);
+    return 2;
+  }
+  const { positional: [alias, query], flags } = parsed;
   if (!alias || query === undefined) {
-    print(`search needs an account and a query.\n${USAGE}`);
+    printErr(`search needs an account and a query.\n${USAGE}`);
     return 2;
   }
   const max = flags.has("--max") ? Number(flags.get("--max")) : 500;
   if (!Number.isInteger(max) || max < 1) {
-    print("--max must be a positive integer.");
+    printErr("--max must be a positive integer.");
     return 2;
   }
   const manager = new AccountManager();
@@ -342,7 +354,7 @@ async function searchCommand(args: string[], deps: CliDeps, print: (line: string
   try {
     config = manager.getAccount(alias);
   } catch (err) {
-    print((err as Error).message);
+    printErr((err as Error).message);
     return 1;
   }
   const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());
@@ -351,25 +363,30 @@ async function searchCommand(args: string[], deps: CliDeps, print: (line: string
   return found.length >= max ? 3 : 0;
 }
 
-async function modifyCommand(args: string[], deps: CliDeps, print: (line: string) => void): Promise<number> {
-  const { positional: [alias], flags } = parseFlags(args);
+async function modifyCommand(args: string[], deps: CliDeps, print: (line: string) => void, printErr: (line: string) => void): Promise<number> {
+  const parsed = parseFlags(args, ["--add", "--remove"], 1);
+  if (typeof parsed === "string") {
+    printErr(`${parsed}\n${USAGE}`);
+    return 2;
+  }
+  const { positional: [alias], flags } = parsed;
   if (!alias) {
-    print(`modify needs an account.\n${USAGE}`);
+    printErr(`modify needs an account.\n${USAGE}`);
     return 2;
   }
   const add = splitLabels(flags.get("--add"));
   const remove = splitLabels(flags.get("--remove"));
   if (add.length === 0 && remove.length === 0) {
-    print("Refused: give --add and/or --remove.");
+    printErr("Refused: give --add and/or --remove.");
     return 1;
   }
   const ids = (deps.readStdin ?? (() => readFileSync(0, "utf-8")))().split("\n").map((l) => l.trim()).filter(Boolean);
   if (ids.length === 0) {
-    print("Refused: no message ids on stdin.");
+    printErr("Refused: no message ids on stdin.");
     return 1;
   }
   if (ids.length > MAX_MODIFY_IDS) {
-    print(`Refused: ${ids.length} ids is more than the ${MAX_MODIFY_IDS} limit.`);
+    printErr(`Refused: ${ids.length} ids is more than the ${MAX_MODIFY_IDS} limit.`);
     return 1;
   }
   const manager = new AccountManager();
@@ -377,15 +394,15 @@ async function modifyCommand(args: string[], deps: CliDeps, print: (line: string
   try {
     config = manager.getAccount(alias);
   } catch (err) {
-    print((err as Error).message);
+    printErr((err as Error).message);
     return 1;
   }
   if (config.readOnly) {
-    print(`Refused: account "${alias}" is configured read-only.`);
+    printErr(`Refused: account "${alias}" is configured read-only.`);
     return 1;
   }
   if (config.draftsOnly) {
-    print(`Refused: account "${alias}" is configured draftsOnly.`);
+    printErr(`Refused: account "${alias}" is configured draftsOnly.`);
     return 1;
   }
   const provider = await (deps.getProvider ?? createProvider)(alias, config, manager.getConfigDir());

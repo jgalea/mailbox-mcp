@@ -29,6 +29,11 @@ describe("read tools", () => {
     expect(result.content[0].text).toContain("sender@test.com");
   });
 
+  it("search_emails caps max_results at 500", async () => {
+    await handleToolCall("search_emails", { account: "personal", query: "q", max_results: 100000 }, ctx);
+    expect(mockProvider.searchMessages).toHaveBeenCalledWith("q", 500, undefined);
+  });
+
   it("read_email fences body and subject at MCP exit", async () => {
     const result = await handleToolCall("read_email", { account: "personal", message_id: "msg-1" }, ctx);
     expect(result.content[0].text).toContain("Hello world");

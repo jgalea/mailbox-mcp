@@ -174,7 +174,7 @@ registerTool(
     const results = await provider.messagesSince(
       args.since as string,
       args.folder as string | undefined,
-      (args.max_results as number) ?? 50,
+      Math.min((args.max_results as number) ?? 50, 500),
     );
     if (results.length === 0) return { content: [{ type: "text", text: "No messages since that timestamp." }] };
     const lines = results.map((m) =>
@@ -200,7 +200,7 @@ registerTool(
   async (args, ctx) => {
     const accounts = Object.keys(ctx.accountManager.listAccounts());
     if (accounts.length === 0) return { content: [{ type: "text", text: "No accounts configured." }] };
-    const max = (args.max_results as number) ?? 10;
+    const max = Math.min((args.max_results as number) ?? 10, 500);
     const query = args.query as string;
     const settled = await Promise.allSettled(
       accounts.map(async (alias) => {

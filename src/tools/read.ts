@@ -20,7 +20,7 @@ registerTool(
     const provider = await ctx.getProvider(args.account as string);
     const results = await provider.searchMessages(
       args.query as string,
-      (args.max_results as number) ?? 20,
+      Math.min((args.max_results as number) ?? 20, 500),
       args.folder as string | undefined,
     );
     if (results.length === 0) return { content: [{ type: "text", text: "No messages found." }] };

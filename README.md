@@ -242,14 +242,14 @@ mailbox-mcp approve <id>   # prints the message, asks "Type yes to send", sends 
 mailbox-mcp reject <id>    # drops it
 ```
 
-Two more commands are for scripts. Both print JSON on stdout only.
+Two more commands are for scripts. On success they print JSON on stdout and nothing else; refusals and failures go to stderr with a non-zero exit (2 for bad arguments, 1 for refusals and errors) and leave stdout empty.
 
 ```
 mailbox-mcp search <account> <query> [--max N]            # JSON array of id, threadId, date, from, subject, snippet, labels; exit 3 if N (default 500) was reached
 printf 'id1\nid2\n' | mailbox-mcp modify <account> --add Promos --remove INBOX,UNREAD   # prints {"tx":"...","count":2}
 ```
 
-`modify` creates missing `--add` labels, refuses on an empty or oversized (over 5000) id list, without `--add`/`--remove`, and on `readOnly` or `draftsOnly` accounts. Each change is logged, so `undo_bulk_op` can reverse it by the printed `tx`.
+`modify` creates missing `--add` labels, refuses on an empty or oversized (over 1000, one Gmail batch call) id list, without `--add`/`--remove`, and on `readOnly` or `draftsOnly` accounts. Each change is logged, so `undo_bulk_op` can reverse it by the printed `tx`.
 
 If you installed with `npx`, run `npx mailbox-mcp pending` and so on. The config directory is the same one the server uses (`MAILBOX_MCP_CONFIG_DIR`, default `~/.mailbox-mcp`), so set it the same way if you changed it.
 

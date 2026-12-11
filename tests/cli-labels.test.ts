@@ -10,13 +10,14 @@ import type { MailProvider } from "../src/providers/interface.js";
 let dir: string;
 let provider: MailProvider;
 let output: string[];
+let errors: string[];
 
 function configure(config: Partial<AccountConfig> = {}): void {
   writeFileSync(join(dir, "accounts.json"), JSON.stringify({ accounts: { a: { provider: "gmail", email: "me@example.com", ...config } } }));
 }
 
 function run(argv: string[], stdin = "") {
-  return runCli(argv, { getProvider: async () => provider, print: (l) => { output.push(l); }, readStdin: () => stdin });
+  return runCli(argv, { getProvider: async () => provider, print: (l) => { output.push(l); }, printErr: (l) => { errors.push(l); }, readStdin: () => stdin });
 }
 
 const summary = (id: string) => ({ id, threadId: `t-${id}`, from: "x@example.net", to: [], subject: "s", snippet: "hi", date: "2026-12-01", labels: ["INBOX"], hasAttachments: false });
@@ -27,6 +28,7 @@ beforeEach(() => {
   process.env.MAILBOX_MCP_LOG_DIR = dir;
   configure();
   output = [];
+  errors = [];
   provider = {
     searchMessages: vi.fn().mockResolvedValue([summary("m1"), summary("m2")]),
     listLabels: vi.fn().mockResolvedValue([{ id: "INBOX", name: "INBOX", type: "system" }, { id: "UNREAD", name: "UNREAD", type: "system" }, { id: "L1", name: "Promos", type: "user" }]),
@@ -93,12 +95,13 @@ describe("mailbox-mcp modify", () => {
 
   it.each([
     ["empty stdin", ["modify", "a", "--add", "X"], ""],
-    ["5001 ids", ["modify", "a", "--add", "X"], Array.from({ length: 5001 }, (_, i) => `m${i}`).join("\n")],
+    ["1001 ids", ["modify", "a", "--add", "X"], Array.from({ length: 1001 }, (_, i) => `m${i}`).join("\n")],
     ["no add or remove", ["modify", "a"], "m1\n"],
   ])("refuses %s", async (_name, argv, stdin) => {
     const code = await run(argv, stdin);
     expect(code).toBe(1);
-    expect(output.join("\n").length).toBeGreaterThan(0);
+    expect(output).toEqual([]);
+    expect(errors.join("\n").length).toBeGreaterThan(0);
     expect(provider.batchModifyLabels).not.toHaveBeenCalled();
     expect(provider.createLabel).not.toHaveBeenCalled();
   });
@@ -122,7 +125,7 @@ describe("mailbox-mcp search over paged Gmail results", () => {
   }
 
   const runGmail = (argv: string[], gmail: unknown) =>
-    runCli(argv, { getProvider: async () => new GmailProvider(gmail as never), print: (l) => { output.push(l); } });
+    runCli(argv, { getProvider: async () => new GmailProvider(gmail as never), print: (l) => { output.push(l); }, printErr: (l) => { errors.push(l); } });
 
   it("follows nextPageToken and exits 0 when fewer than --max exist", async () => {
     const { gmail, list } = pagedGmail();
@@ -187,12 +190,31 @@ describe("CLI error handling", () => {
   it("prints one line and exits 1 when search throws", async () => {
     vi.mocked(provider.searchMessages).mockRejectedValue(new Error("boom\n    at stack"));
     expect(await run(["search", "a", "q"])).toBe(1);
-    expect(output).toEqual(["search failed: boom"]);
+    expect(output).toEqual([]);
+    expect(errors).toEqual(["search failed: boom"]);
   });
 
   it("prints one line and exits 1 when modify throws", async () => {
     vi.mocked(provider.batchModifyLabels).mockRejectedValue(new Error("nope"));
     expect(await run(["modify", "a", "--add", "Promos"], "m1\n")).toBe(1);
-    expect(output).toEqual(["modify failed: nope"]);
+    expect(output).toEqual([]);
+    expect(errors).toEqual(["modify failed: nope"]);
+  });
+});
+
+describe("argument validation", () => {
+  it.each([
+    ["flag value that is a flag", ["modify", "a", "--add", "--remove", "INBOX"], "m1\n"],
+    ["unknown flag", ["modify", "a", "--rmove", "INBOX,UNREAD"], "m1\n"],
+    ["extra positional on modify", ["modify", "a", "b", "--add", "X"], "m1\n"],
+    ["unknown flag on search", ["search", "a", "q", "--limit", "5"], ""],
+    ["extra positional on search", ["search", "a", "q", "extra"], ""],
+  ])("rejects %s with exit 2", async (_n, argv, stdin) => {
+    expect(await run(argv, stdin)).toBe(2);
+    expect(output).toEqual([]);
+    expect(errors.join("\n")).toMatch(/Usage:/);
+    expect(provider.batchModifyLabels).not.toHaveBeenCalled();
+    expect(provider.createLabel).not.toHaveBeenCalled();
+    expect(provider.searchMessages).not.toHaveBeenCalled();
   });
 });

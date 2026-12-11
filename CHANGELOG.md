@@ -3,8 +3,9 @@
 ## 0.14.0 — 2026-12-11
 
 ### Added
-- `mailbox-mcp search <account> <query> [--max N]` prints matching messages as a JSON array (`id`, `threadId`, `date`, `from`, `subject`, `labels`). `--max` defaults to 500, and the command exits 3 when the result count reaches it so a script never silently misses mail.
-- `mailbox-mcp modify <account> [--add L1,L2] [--remove L3,L4]` reads message ids from stdin (one per line), creates any missing `--add` labels, applies the change and prints `{"tx","count"}`. The change is logged like `bulk_modify`, so `undo_bulk_op` reverses it. It refuses, with exit 1 and no provider call, on zero ids, more than 5000 ids, no `--add`/`--remove`, and `readOnly` or `draftsOnly` accounts.
+- `mailbox-mcp search <account> <query> [--max N]` prints matching messages as a JSON array (`id`, `threadId`, `date`, `from`, `subject`, `snippet`, `labels`). `--max` defaults to 500, and the command exits 3 when the result count reaches it so a script never silently misses mail.
+- `mailbox-mcp modify <account> [--add L1,L2] [--remove L3,L4]` reads message ids from stdin (one per line), creates any missing `--add` labels, applies the change and prints `{"tx","count"}`. The change is logged like `bulk_modify`, so `undo_bulk_op` reverses it. It refuses, with exit 1 and no provider call, on zero ids, more than 1000 ids (one Gmail batch call, so the logged change is all or nothing), no `--add`/`--remove`, and `readOnly` or `draftsOnly` accounts.
+- Gmail search pages through results (500 per request), so a limit above 500 returns that many messages, and retries per-message fetches with backoff when Gmail reports a quota error. The MCP search tools (`search_emails`, `multi_account_search`, `emails_since`) cap `max_results` at 500.
 - `batch_modify_emails` now records a transaction, so `undo_bulk_op` can reverse it.
 
 ## 0.13.1 — 2026-10-10
