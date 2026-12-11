@@ -107,6 +107,15 @@ function parseMessage(data: GmailMessage): EmailMessage {
   };
 }
 
+function isQuotaError(err: unknown): boolean {
+  const e = err as { code?: number | string; status?: number; errors?: { reason?: string }[]; response?: { data?: { error?: { errors?: { reason?: string }[] } } } };
+  const status = Number(e.status ?? e.code);
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const reasons = [...(e.errors ?? []), ...(e.response?.data?.error?.errors ?? [])].map((x) => x.reason);
+  return reasons.some((r) => r === "rateLimitExceeded" || r === "userRateLimitExceeded");
+}
+
 function toSummary(msg: EmailMessage): EmailSummary {
   return {
     id: msg.id, threadId: msg.threadId, from: msg.from, to: msg.to,
@@ -153,7 +162,10 @@ export class GmailProvider implements MailProvider {
     attachments: true, inboxSummary: true,
   };
 
-  constructor(private gmail: GmailClient) {}
+  constructor(
+    private gmail: GmailClient,
+    private sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {}
 
   private sendAsCache?: string[];
 
@@ -185,22 +197,34 @@ export class GmailProvider implements MailProvider {
     // Fetch metadata with bounded concurrency. Sequential per-message gets caused
     // search_emails to exceed Claude Code's MCP request timeout on large pages
     // (500 messages × ~50ms = ~25s) and the client closed the transport silently.
-    const CONCURRENCY = 20;
+    const CONCURRENCY = 8;
     const results: EmailSummary[] = new Array(messages.length);
     let cursor = 0;
     async function worker(this: GmailProvider) {
       while (true) {
         const i = cursor++;
         if (i >= messages.length) return;
-        const full = await this.gmail.users.messages.get({
+        const full = await this.withQuotaRetry<any>(() => this.gmail.users.messages.get({
           userId: "me", id: messages[i].id!, format: "metadata",
           metadataHeaders: ["From", "To", "Subject", "Date", "Authentication-Results"],
-        });
+        }));
         results[i] = toSummary(parseMessage(full.data));
       }
     }
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, messages.length) }, () => worker.call(this)));
     return results;
+  }
+
+  private async withQuotaRetry<T = any>(call: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await call();
+      } catch (err) {
+        if (attempt >= 6 || !isQuotaError(err)) throw err;
+        const delay = Math.min(32000, 1000 * 2 ** (attempt - 1));
+        await this.sleep(delay / 2 + Math.random() * (delay / 2));
+      }
+    }
   }
 
   async findMessageIds(query: string, folder?: string, maxResults?: number): Promise<string[]> {

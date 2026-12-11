@@ -141,3 +141,58 @@ describe("mailbox-mcp search over paged Gmail results", () => {
     expect(list.mock.calls[1][0].maxResults).toBe(100);
   });
 });
+
+describe("Gmail metadata fetch under quota pressure", () => {
+  const quotaError = (reason: string, code = 403) => Object.assign(new Error("quota"), { code, errors: [{ reason }] });
+  const setup = (get: ReturnType<typeof vi.fn>) => {
+    const gmail = { users: { messages: { list: vi.fn().mockResolvedValue({ data: { messages: [{ id: "g1" }] } }), get } } };
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    return { provider: new GmailProvider(gmail as never, sleep), sleep };
+  };
+  const ok = { data: { id: "g1", threadId: "t1", labelIds: ["INBOX"], payload: { headers: [] } } };
+
+  it("retries rateLimitExceeded and succeeds on the third call", async () => {
+    const get = vi.fn().mockRejectedValueOnce(quotaError("rateLimitExceeded")).mockRejectedValueOnce(quotaError("userRateLimitExceeded")).mockResolvedValue(ok);
+    const { provider: p, sleep } = setup(get);
+    const found = await p.searchMessages("q", 10);
+    expect(found.map((m) => m.id)).toEqual(["g1"]);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries on 429", async () => {
+    const get = vi.fn().mockRejectedValueOnce(quotaError("x", 429)).mockResolvedValue(ok);
+    const { provider: p } = setup(get);
+    expect(await p.searchMessages("q", 10)).toHaveLength(1);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails immediately on a non-quota 403", async () => {
+    const get = vi.fn().mockRejectedValue(quotaError("forbidden"));
+    const { provider: p, sleep } = setup(get);
+    await expect(p.searchMessages("q", 10)).rejects.toThrow("quota");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("gives up after 6 attempts", async () => {
+    const get = vi.fn().mockRejectedValue(quotaError("rateLimitExceeded"));
+    const { provider: p } = setup(get);
+    await expect(p.searchMessages("q", 10)).rejects.toThrow();
+    expect(get).toHaveBeenCalledTimes(6);
+  });
+});
+
+describe("CLI error handling", () => {
+  it("prints one line and exits 1 when search throws", async () => {
+    vi.mocked(provider.searchMessages).mockRejectedValue(new Error("boom\n    at stack"));
+    expect(await run(["search", "a", "q"])).toBe(1);
+    expect(output).toEqual(["search failed: boom"]);
+  });
+
+  it("prints one line and exits 1 when modify throws", async () => {
+    vi.mocked(provider.batchModifyLabels).mockRejectedValue(new Error("nope"));
+    expect(await run(["modify", "a", "--add", "Promos"], "m1\n")).toBe(1);
+    expect(output).toEqual(["modify failed: nope"]);
+  });
+});

@@ -161,8 +161,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return approve(found.spec, found.digest, deps, print, now);
   }
 
-  if (command === "search") return searchCommand(argv.slice(1), deps, print);
-  if (command === "modify") return modifyCommand(argv.slice(1), deps, print);
+  if (command === "search" || command === "modify") {
+    try {
+      return await (command === "search" ? searchCommand : modifyCommand)(argv.slice(1), deps, print);
+    } catch (err) {
+      print(`${command} failed: ${redactTokens(display(((err as Error).message ?? String(err)).split("\n")[0]))}`);
+      return 1;
+    }
+  }
 
   if (command === "help" || command === "--help" || command === "-h") {
     print(USAGE);
