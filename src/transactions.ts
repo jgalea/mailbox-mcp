@@ -19,7 +19,7 @@ export interface TransactionRecord {
   id: string;
   ts: string;
   account: string;
-  tool: "bulk_modify" | "bulk_trash";
+  tool: "bulk_modify" | "bulk_trash" | "batch_modify_emails" | "cli_modify";
   query: string;
   folder?: string;
   add_labels: string[];

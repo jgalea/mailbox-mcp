@@ -1,4 +1,5 @@
 import { registerTool, lookupAccount, readOnlyRefusal } from "./registry.js";
+import { applyLabelChange } from "../label-ops.js";
 import { recordTransaction, listTransactions, findTransaction, markReversed } from "../transactions.js";
 
 registerTool(
@@ -47,7 +48,7 @@ registerTool(
 );
 
 registerTool(
-  { name: "batch_modify_emails", description: "Add or remove labels/flags on multiple messages",
+  { name: "batch_modify_emails", description: "Add or remove labels/flags on multiple messages by id. The change is logged and reversible via undo_bulk_op.",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Account alias" },
       message_ids: { type: "array", items: { type: "string" }, description: "Message IDs" },
@@ -56,8 +57,8 @@ registerTool(
     }, required: ["account", "message_ids"] } },
   async (args, ctx) => {
     const provider = await ctx.getProvider(args.account as string);
-    await provider.batchModifyLabels(args.message_ids as string[], (args.add_labels as string[]) ?? [], (args.remove_labels as string[]) ?? []);
-    return { content: [{ type: "text", text: `${(args.message_ids as string[]).length} messages updated.` }] };
+    const tx = await applyLabelChange(provider, args.account as string, args.message_ids as string[], (args.add_labels as string[]) ?? [], (args.remove_labels as string[]) ?? [], "batch_modify_emails");
+    return { content: [{ type: "text", text: `${tx.message_ids.length} messages updated. Reversible via undo_bulk_op id=${tx.id}` }] };
   }
 );
 
@@ -139,23 +140,14 @@ registerTool(
     if (ids.length === 0) {
       return { content: [{ type: "text", text: "No messages matched the query." }] };
     }
-    await provider.batchModifyLabels(ids, add, remove);
-    const tx = recordTransaction({
-      account: args.account as string,
-      tool: "bulk_modify",
-      query: args.query as string,
-      folder: args.folder as string | undefined,
-      add_labels: add,
-      remove_labels: remove,
-      message_ids: ids,
-    });
+    const tx = await applyLabelChange(provider, args.account as string, ids, add, remove, "bulk_modify", args.query as string, args.folder as string | undefined);
     const summary = [add.length ? `added [${add.join(", ")}]` : null, remove.length ? `removed [${remove.join(", ")}]` : null].filter(Boolean).join(" and ");
     return { content: [{ type: "text", text: `${ids.length} messages updated — ${summary}. Reversible via undo_bulk_op id=${tx.id}` }] };
   }
 );
 
 registerTool(
-  { name: "list_recent_bulk_ops", description: "List recent bulk_modify and bulk_trash operations recorded in the transaction log. Use to find an op id for undo_bulk_op.",
+  { name: "list_recent_bulk_ops", description: "List recent bulk_modify, bulk_trash and batch_modify_emails operations recorded in the transaction log. Use to find an op id for undo_bulk_op.",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Optional account filter." },
       limit: { type: "number", description: "Max records to return (default 20)." },
@@ -173,7 +165,7 @@ registerTool(
 );
 
 registerTool(
-  { name: "undo_bulk_op", description: "Reverse a previously recorded bulk_modify or bulk_trash by replaying the inverse label change against the exact ids that were touched. Find the op id from list_recent_bulk_ops. Idempotent on already-reversed ops (refuses to re-reverse).",
+  { name: "undo_bulk_op", description: "Reverse a previously recorded bulk_modify, bulk_trash or batch_modify_emails by replaying the inverse label change against the exact ids that were touched. Find the op id from list_recent_bulk_ops. Idempotent on already-reversed ops (refuses to re-reverse).",
     inputSchema: { type: "object" as const, properties: {
       op_id: { type: "string", description: "The op id from list_recent_bulk_ops." },
     }, required: ["op_id"] } },
