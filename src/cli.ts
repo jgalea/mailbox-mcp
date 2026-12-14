@@ -12,7 +12,8 @@ import type { Attachment, MailProvider } from "./providers/interface.js";
 
 // The approve CLI is the other half of approval: "external". It is the only
 // thing that can turn a pending file into a sent message, and it insists on a
-// human at a terminal: the confirmation is read from /dev/tty, never stdin.
+// human at a terminal: the confirmation is read from /dev/tty (the console on
+// Windows), never stdin.
 
 export interface Terminal {
   write(text: string): void;
@@ -46,27 +47,37 @@ const USAGE = [
 const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 
 // A process with no controlling terminal, which is what an agent's shell is,
-// cannot open /dev/tty. Piping "yes" into stdin does nothing here.
-export function openTty(): Terminal {
-  let fd: number;
+// cannot open /dev/tty. Piping "yes" into stdin does nothing here. Windows has
+// no /dev/tty: the console's input and output buffers are separate devices,
+// and a process without a console cannot open them either.
+export function openTty(os: NodeJS.Platform = process.platform): Terminal {
+  const windows = os === "win32";
+  let input: number | undefined;
+  let output: number;
   try {
-    fd = openSync("/dev/tty", "r+");
+    input = openSync(windows ? "\\\\.\\CONIN$" : "/dev/tty", "r+");
+    output = windows ? openSync("\\\\.\\CONOUT$", "r+") : input;
   } catch (err) {
+    if (input !== undefined) closeSync(input);
     const code = (err as NodeJS.ErrnoException).code ?? "error";
-    throw new Error(`approve needs an interactive terminal and /dev/tty could not be opened (${code}). Run it yourself in a terminal; it is deliberately impossible from a non-interactive shell.`);
+    throw new Error(`approve needs an interactive terminal and ${windows ? "the console" : "/dev/tty"} could not be opened (${code}). Run it yourself in a terminal; it is deliberately impossible from a non-interactive shell.`);
   }
+  const fdIn = input;
   return {
-    write: (text) => { writeSync(fd, text); },
+    write: (text) => { writeSync(output, text); },
     readLine: () => {
       const bytes: number[] = [];
       const byte = Buffer.alloc(1);
-      while (readSync(fd, byte, 0, 1, null) === 1) {
+      while (readSync(fdIn, byte, 0, 1, null) === 1) {
         if (byte[0] === 0x0a) break;
         bytes.push(byte[0]);
       }
       return Buffer.from(bytes).toString("utf-8").replace(/\r$/, "");
     },
-    close: () => { closeSync(fd); },
+    close: () => {
+      closeSync(fdIn);
+      if (output !== fdIn) closeSync(output);
+    },
   };
 }
 
