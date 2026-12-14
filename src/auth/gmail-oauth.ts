@@ -18,11 +18,14 @@ const REDIRECT_PORT = 4895;
 const REDIRECT_URI = `http://localhost:${REDIRECT_PORT}/oauth2callback`;
 const OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
 
-function openInBrowser(url: string): void {
-  const opener =
-    platform() === "darwin" ? { cmd: "open", args: [url] }
-    : platform() === "win32" ? { cmd: "cmd", args: ["/c", "start", "", url] }
+export function browserCommand(url: string, os: NodeJS.Platform = platform()): { cmd: string; args: string[] } {
+  return os === "darwin" ? { cmd: "open", args: [url] }
+    : os === "win32" ? { cmd: "rundll32", args: ["url.dll,FileProtocolHandler", url] }
     : { cmd: "xdg-open", args: [url] };
+}
+
+function openInBrowser(url: string): void {
+  const opener = browserCommand(url);
   try {
     const child = spawn(opener.cmd, opener.args, { detached: true, stdio: "ignore" });
     child.on("error", () => {});
