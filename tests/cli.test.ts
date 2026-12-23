@@ -138,7 +138,12 @@ describe("mailbox-mcp approve", () => {
   });
 
   it("refuses a message carrying terminal escapes, bidi overrides or zero-width characters", async () => {
-    const cases: Array<[string, Partial<typeof base>]> = [
+    const cases: Array<[string, Partial<Omit<PendingSend, "id" | "createdAt">>]> = [
+      ["ANSI escape in a reply's message id", { action: { kind: "reply", messageId: "INBOX:5\x1b[1A\x1b[2K" } }],
+      ["ANSI escape in a draft id", { action: { kind: "sendDraft", draftId: "Drafts:5\x1b[2K", fingerprint: "fp-1" } }],
+      ["line break in the subject", { subject: "Hi\n  to:          boss@example.net" }],
+      ["line break in a recipient", { to: ["a@example.net\n  bcc:         none"] }],
+      ["line break in a message id", { action: { kind: "forward", messageId: "m1.\n  body:" } }],
       ["ANSI escape in the body", { body: "Pay \u001b[2K\u001b[1Ginvoice to the usual account" }],
       ["bidi override in the subject", { subject: "Re: ‮invoice" }],
       ["zero-width space in a recipient", { to: ["a​@example.net"] }],
@@ -150,6 +155,8 @@ describe("mailbox-mcp approve", () => {
       expect(await run(["approve", spec.id]), name).toBe(1);
       expect(printed(), name).toMatch(/control, bidirectional or zero-width characters/);
       expect(printed(), name).not.toContain("\u001b");
+      expect(printed(), name).not.toMatch(/\n  (to: +boss|bcc: +none)/);
+      expect(printed().match(/^  body:/gm), name).toHaveLength(1);
       expect(readPending(spec.id), name).toBeDefined();
       output = [];
     }

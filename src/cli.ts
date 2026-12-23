@@ -83,11 +83,14 @@ export function openTty(os: NodeJS.Platform = process.platform): Terminal {
 
 // Terminal escapes, bidi overrides and zero-width characters can make the
 // screen show something other than what will be sent. Such a message is never
-// approved from here: the count is reported and the user rejects it. A CRLF in
-// the body is an ordinary line break; a lone \r is not.
+// approved from here: the count is reported and the user rejects it. A line
+// break belongs only in the body, where a CRLF counts as one but a lone \r does
+// not; anywhere else it could draw a line that looks like another field.
 export function hiddenCharacterCount(spec: PendingSend): number {
-  const fields = [spec.from ?? "", ...spec.to, ...spec.cc, ...spec.bcc, spec.subject, lineBreaks(spec.body), ...spec.attachments.flatMap((a) => [a.name, a.path])];
-  return fields.reduce((n, f) => n + stripInvisibleChars(f).removed + (f.match(CONTROL_CHARS)?.length ?? 0), 0);
+  const target = spec.action.kind === "send" ? "" : spec.action.kind === "sendDraft" ? spec.action.draftId : spec.action.messageId;
+  const oneLine = [spec.account, spec.from ?? "", ...spec.to, ...spec.cc, ...spec.bcc, spec.subject, target, ...spec.attachments.flatMap((a) => [a.name, a.path])];
+  const count = (f: string) => stripInvisibleChars(f).removed + (f.match(CONTROL_CHARS)?.length ?? 0);
+  return oneLine.reduce((n, f) => n + count(f) + (f.match(/\n/g)?.length ?? 0), count(lineBreaks(spec.body)));
 }
 
 const lineBreaks = (text: string): string => text.replace(/\r\n/g, "\n");
@@ -96,14 +99,16 @@ function display(text: string): string {
   return stripInvisibleChars(text).text.replace(CONTROL_CHARS, "?");
 }
 
+const displayLine = (text: string): string => display(text).replace(/\n/g, "?").replace(/\t/g, " ");
+
 function describeAction(spec: PendingSend): string | null {
   switch (spec.action.kind) {
     case "reply":
-      return `Reply to message ${spec.action.messageId}${spec.action.replyAll ? " (reply all)" : ""}.`;
+      return `Reply to message ${displayLine(spec.action.messageId)}${spec.action.replyAll ? " (reply all)" : ""}.`;
     case "forward":
-      return `Forward of message ${spec.action.messageId}; the provider appends the original below the note.`;
+      return `Forward of message ${displayLine(spec.action.messageId)}; the provider appends the original below the note.`;
     case "sendDraft":
-      return `Sends draft ${spec.action.draftId} exactly as it was when queued; approve refuses if the draft changed since. Open the draft in your mail client to review its body.`;
+      return `Sends draft ${displayLine(spec.action.draftId)} exactly as it was when queued; approve refuses if the draft changed since. Open the draft in your mail client to review its body.`;
     default:
       return null;
   }
@@ -114,16 +119,16 @@ const INTERRUPTED = "interrupted, may already have been sent";
 export function formatPending(spec: PendingSend, now: number = Date.now(), full = true, interrupted = false): string {
   const status = interrupted ? `  ${INTERRUPTED}` : isExpired(spec, now) ? "  EXPIRED" : "";
   const lines = [
-    `${spec.id}  ${spec.account}  ${spec.tool}  queued ${spec.createdAt}${status}`,
-    `  reason:      ${spec.reason === "untrusted-read" ? `untrusted-read lock (${display(spec.taintedBy ?? "")})` : "approval: external"}`,
-    `  from:        ${spec.from ? display(spec.from) : "(account default)"}`,
-    `  to:          ${display(spec.to.join(", "))}`,
+    `${spec.id}  ${displayLine(spec.account)}  ${displayLine(spec.tool)}  queued ${displayLine(spec.createdAt)}${status}`,
+    `  reason:      ${spec.reason === "untrusted-read" ? `untrusted-read lock (${displayLine(spec.taintedBy ?? "")})` : "approval: external"}`,
+    `  from:        ${spec.from ? displayLine(spec.from) : "(account default)"}`,
+    `  to:          ${displayLine(spec.to.join(", "))}`,
   ];
-  if (spec.cc.length) lines.push(`  cc:          ${display(spec.cc.join(", "))}`);
-  if (spec.bcc.length) lines.push(`  bcc:         ${display(spec.bcc.join(", "))}`);
-  lines.push(`  subject:     ${spec.subject ? display(spec.subject) : "(draft subject)"}`);
+  if (spec.cc.length) lines.push(`  cc:          ${displayLine(spec.cc.join(", "))}`);
+  if (spec.bcc.length) lines.push(`  bcc:         ${displayLine(spec.bcc.join(", "))}`);
+  lines.push(`  subject:     ${spec.subject ? displayLine(spec.subject) : "(draft subject)"}`);
   if (spec.attachments.length) {
-    lines.push(`  attachments: ${spec.attachments.map((a) => `${display(a.name)} (${a.size} bytes)`).join(", ")}`);
+    lines.push(`  attachments: ${spec.attachments.map((a) => `${displayLine(a.name)} (${a.size} bytes)`).join(", ")}`);
   }
   const note = describeAction(spec);
   if (note) lines.push(`  note:        ${note}`);
@@ -131,13 +136,13 @@ export function formatPending(spec: PendingSend, now: number = Date.now(), full 
   if (omitted.length) {
     lines.push(
       `  not included: ${omitted.length} attachment(s) of the original message:`,
-      ...new ResponseFence().header(display(omitted.join("\n")), "filename").split("\n").map((l) => `    ${l}`),
+      ...new ResponseFence().header(omitted.map(displayLine).join("\n"), "filename").split("\n").map((l) => `    ${l}`),
       "    To include them, reject this and ask for them to be saved with download_attachment and passed in attachments.",
     );
   }
   if (full) {
     if (spec.attachments.length) {
-      for (const a of spec.attachments) lines.push(`  attachment path: ${display(a.path)}`);
+      for (const a of spec.attachments) lines.push(`  attachment path: ${displayLine(a.path)}`);
     }
     if (spec.html) lines.push("  body is HTML");
     lines.push("  body:", "  ----", ...(spec.body ? display(lineBreaks(spec.body)).split("\n").map((l) => `  ${l}`) : ["  (see note)"]), "  ----");

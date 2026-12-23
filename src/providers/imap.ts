@@ -38,14 +38,14 @@ function parseImapMessageId(raw: string): ImapMessageId {
   const idx = raw.lastIndexOf(":");
   if (idx > 0) {
     const folder = raw.slice(0, idx);
-    const uid = parseInt(raw.slice(idx + 1), 10);
-    if (!Number.isNaN(uid)) return { folder, uid };
+    const uid = raw.slice(idx + 1);
+    if (/^\d+$/.test(uid)) return { folder, uid: Number(uid) };
   }
-  const uid = parseInt(raw, 10);
-  if (Number.isNaN(uid)) {
+  // Digits only: parseInt would accept "5" with anything after it.
+  if (!/^\d+$/.test(raw)) {
     throw new Error(`Invalid IMAP message id: "${raw}"`);
   }
-  return { folder: "INBOX", uid };
+  return { folder: "INBOX", uid: Number(raw) };
 }
 
 /**

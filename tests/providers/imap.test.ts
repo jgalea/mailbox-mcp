@@ -925,6 +925,10 @@ describe("ImapProvider drafts", () => {
 });
 
 describe("ImapProvider reading", () => {
+  it.each(["INBOX:5\x1b[2K", "INBOX:5x", "5 6", "INBOX:"])("refuses the malformed message id %j", async (id) => {
+    await expect(make({}).readMessage(id)).rejects.toThrow(/Invalid IMAP message id/);
+  });
+
   const reader = (bodyStructure: any, parts: Record<string, string | Buffer>, envelope: any = env()) => fakeImap({
     fetchOne: vi.fn().mockResolvedValue({ uid: 4, envelope, bodyStructure }),
     download: vi.fn(async (_u: any, part: string) => ({ meta: {}, content: streamOf(parts[part] ?? "") })),
