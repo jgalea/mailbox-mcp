@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.1 — 2026-12-23
+
+### Fixed
+- Message bodies are written with CRLF line endings. Drafts and sent mail used to carry the body's bare LFs, and strict IMAP servers refused them with "Message contains bare newlines" (#34).
+- `mailbox-mcp approve` works on Windows: it reads the confirmation from the console, since Windows has no `/dev/tty` (#33).
+- Gmail sign-in on Windows opens the whole URL. It went through `cmd`, which cut it at the first `&`, and Google answered "response_type missing" (#32).
+
 ## 0.15.0 — 2026-12-11
 
 ### Added
