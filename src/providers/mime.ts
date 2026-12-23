@@ -125,10 +125,11 @@ function referencesHeader(references: string): string {
 export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   const hasAttachments = !!opts.attachments && opts.attachments.length > 0;
   const bodyContentType = opts.html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8";
-
-  const longLine = opts.body.split(/\r?\n/).some((line) => Buffer.byteLength(line) > 998);
+  // RFC 5322 forbids bare CR or LF; strict IMAP servers refuse the APPEND.
+  const text = opts.body.replace(/\r\n|\r|\n/g, "\r\n");
+  const longLine = text.split("\r\n").some((line) => Buffer.byteLength(line) > 998);
   const bodyEncoding = longLine ? "base64" : "8bit";
-  const body = longLine ? base64Wrap(Buffer.from(opts.body.replace(/\r?\n/g, "\r\n"), "utf-8")) : opts.body;
+  const body = longLine ? base64Wrap(Buffer.from(text, "utf-8")) : text;
 
   const headers: string[] = [];
   headers.push(`Date: ${rfc5322Date()}`);
