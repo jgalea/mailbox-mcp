@@ -97,7 +97,7 @@ function hexColor(digits: string): Paint | undefined {
 function hueColor(kind: string, parts: string[]): Paint | null | undefined {
   const [hue, ...rest] = parts;
   const turn = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(deg|grad|rad|turn)?$/.exec(hue === "none" ? "0" : hue ?? "");
-  const h = Number(turn?.[1]) * { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }[turn?.[2] ?? "deg"]!;
+  const h = Math.max(-1e6, Math.min(1e6, Number(turn?.[1]))) * { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }[turn?.[2] ?? "deg"]!;
   const [x, y, a = 1] = rest.map((p, i) => {
     const n = p === "none" ? 0 : /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%?$/.test(p) ? parseFloat(p) : NaN;
     return Math.min(1, Math.max(0, i === 2 && !p.endsWith("%") ? n : n / 100));
@@ -261,6 +261,7 @@ interface Props extends Record<BoxProp, Length | null> {
   textFill: Paint | null | "inherit";
   /** Set by rules that may not apply. */
   doubtfulColors: Paint[];
+  doubtfulFills: Paint[];
   doubtfulBackgrounds: Paint[];
   doubtfulBox: Declared;
   /** Perhaps coloured by a rule there was no budget left to check. */
@@ -298,7 +299,7 @@ function distinctPaints(a: Paint[] = [], b: Paint[] = []): Paint[] {
 function mergeDeclared(into: Declared, from: Declared, extraRank = 0): void {
   for (const prop of Object.keys(from) as Array<keyof Props>) {
     // Any combination of the rules that may not apply is possible, so none of them replaces another.
-    if (prop === "doubtfulColors" || prop === "doubtfulBackgrounds") {
+    if (prop === "doubtfulColors" || prop === "doubtfulFills" || prop === "doubtfulBackgrounds") {
       const paints = distinctPaints(into[prop]?.value, from[prop]!.value);
       into[prop] = { value: paints, rank: 0 };
       if (paints.length > MAX_DOUBTFUL_PAINTS) into.doubtful = { value: true, rank: 0 };
@@ -569,9 +570,11 @@ function doubtfulCase(declared: Declared): Declared {
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (Object.keys(box).length) doubt.doubtfulBox = { value: box, rank: 0 };
-  const color = (declared.textFill ?? declared.color)?.value;
+  const color = declared.color?.value;
+  const fill = declared.textFill?.value;
   if (color && color !== "inherit") doubt.doubtfulColors = { value: [color], rank: 0 };
-  if (color === null || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
+  if (fill && fill !== "inherit") doubt.doubtfulFills = { value: [fill], rank: 0 };
+  if (color === null || fill === null || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
   return doubt;
 }
 
@@ -656,15 +659,37 @@ function blockApplies(prelude: string): Verdict {
   }
 }
 
+/** The text between braces, wherever they are nested. */
+function splitAtBraces(css: string): string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  for (let i = 0; i < css.length; i++) {
+    if (css[i] === "{" || css[i] === "}") {
+      pieces.push(css.slice(start, i));
+      start = i + 1;
+    } else {
+      i = skipCssToken(css, i);
+    }
+  }
+  pieces.push(css.slice(start));
+  return pieces;
+}
+
+function lastSemicolon(css: string): number {
+  let last = -1;
+  for (let i = findTopLevel(css, 0, ";"); i < css.length; i = findTopLevel(css, i + 1, ";")) last = i;
+  return last;
+}
+
 /** Not every client reads nested rules. What they declare may apply to the outer rule or to the last part of their own selector. */
 function addNestedRules(sheet: Stylesheet, outer: string, block: string): void {
   const doubt: Declared = {};
-  const pieces = block.split(/[{}]/);
+  const pieces = splitAtBraces(block);
   pieces.forEach((piece, i) => {
     const doubtful = doubtfulCase(parseDeclarations(piece, 0));
     mergeDeclared(doubt, doubtful);
     const before = i ? pieces[i - 1] : "";
-    const inner = before.slice(before.lastIndexOf(";") + 1).trim();
+    const inner = before.slice(lastSemicolon(before) + 1).trim();
     if (!inner || inner.startsWith("@")) return;
     const selectors = splitTopLevel(inner, ",").map((selector) => selector.replace(/&/g, " ").replace(/^[>+~\s]+/, "").trim());
     addSelectors(sheet, selectors.join(","), {}, doubtful, false);
@@ -695,8 +720,7 @@ function parseStylesheet(source: string, into: Stylesheet, media: Verdict): void
     pos = end + 1;
     if (atRule) continue;
     // Older clients refuse a rule after a stray semicolon.
-    let semicolon = -1;
-    for (let i = nested ? findTopLevel(prelude, 0, ";") : prelude.length; i < prelude.length; i = findTopLevel(prelude, i + 1, ";")) semicolon = i;
+    const semicolon = nested ? lastSemicolon(prelude) : -1;
     addRule(into, prelude.slice(semicolon + 1), block, certain[certain.length - 1] && semicolon < 0);
     if (block.includes("{")) addNestedRules(into, prelude.slice(semicolon + 1), block);
   }
@@ -722,6 +746,7 @@ interface Style {
   unresolved: boolean;
   doubtful: boolean;
   doubtfulColors?: Paint[];
+  doubtfulFills?: Paint[];
   doubtfulBackgrounds?: Paint[];
   preserve: boolean;
 }
@@ -778,6 +803,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   if (color !== undefined && color !== "inherit") style.color = color;
   if (color !== undefined && color !== "inherit") style.doubtfulColors = get("doubtfulColors");
   else if (get("doubtfulColors")) style.doubtfulColors = distinctPaints(parent.doubtfulColors, get("doubtfulColors"));
+  if (fill !== undefined && fill !== "inherit") style.doubtfulFills = get("doubtfulFills");
+  else if (get("doubtfulFills")) style.doubtfulFills = distinctPaints(parent.doubtfulFills, get("doubtfulFills"));
   if ((color !== undefined && color !== "inherit") || fill === null) style.unresolved = color === null || fill === null;
   if (fill !== undefined && fill !== "inherit") style.textFill = fill;
   style.recolored ||= !!get("recolored");
@@ -824,10 +851,11 @@ function matchesBackground(style: Style, paint = textPaint(style), background = 
 /** For text that is not hidden for certain. */
 function mayBeHidden(style: Style): boolean {
   if (style.doubtful || style.unresolved || !style.background || (style.covered && matchesBackground(style))) return true;
-  const { doubtfulColors = [], doubtfulBackgrounds = [] } = style;
-  if (Math.max(doubtfulColors.length, doubtfulBackgrounds.length) > MAX_DOUBTFUL_PAINTS) return true;
-  return doubtfulColors.some((color) => matchesBackground(style, color)) ||
-    doubtfulBackgrounds.some((background) => [textPaint(style), ...doubtfulColors].some((color) => matchesBackground(style, color, background)));
+  const { doubtfulColors = [], doubtfulFills = [], doubtfulBackgrounds = [] } = style;
+  if (Math.max(doubtfulColors.length, doubtfulFills.length, doubtfulBackgrounds.length) > MAX_DOUBTFUL_PAINTS) return true;
+  const paints = style.textFill === undefined ? [...doubtfulFills, ...doubtfulColors] : doubtfulFills;
+  return paints.some((paint) => matchesBackground(style, paint)) ||
+    doubtfulBackgrounds.some((background) => [textPaint(style), ...paints].some((paint) => matchesBackground(style, paint, background)));
 }
 
 const LATIN1_ENTITIES =
