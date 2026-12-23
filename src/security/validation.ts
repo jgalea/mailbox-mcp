@@ -9,8 +9,9 @@ PRIVATE_RANGES.addSubnet("172.16.0.0", 12);
 PRIVATE_RANGES.addSubnet("192.168.0.0", 16);
 PRIVATE_RANGES.addSubnet("169.254.0.0", 16);
 PRIVATE_RANGES.addAddress("0.0.0.0");
-PRIVATE_RANGES.addAddress("::", "ipv6");
-PRIVATE_RANGES.addAddress("::1", "ipv6");
+// ::/96 holds ::, ::1 and IPv4-compatible addresses; 64:ff9b::/96 is NAT64.
+PRIVATE_RANGES.addSubnet("::", 96, "ipv6");
+PRIVATE_RANGES.addSubnet("64:ff9b::", 96, "ipv6");
 PRIVATE_RANGES.addSubnet("fc00::", 7, "ipv6");
 PRIVATE_RANGES.addSubnet("fe80::", 10, "ipv6");
 
@@ -68,7 +69,7 @@ export function validateNoSSRF(urlString: string): void {
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 
   // Block known dangerous hostnames
-  if (BLOCKED_HOSTNAMES.includes(hostname)) {
+  if (BLOCKED_HOSTNAMES.includes(hostname) || hostname.endsWith(".localhost")) {
     throw new Error(`URL targets a private/reserved address: blocked`);
   }
 

@@ -88,6 +88,48 @@ describe("mailbox-mcp approve", () => {
     expect(existsSync(join(dir, "sends.jsonl"))).toBe(false);
   });
 
+  it.each([
+    ["nodemailer, closed after DATA", Object.assign(new Error("Connection closed unexpectedly"), { code: "ECONNECTION", command: "CONN" })],
+    ["a JMAP gateway error", new Error("JMAP API error: 502")],
+    ["a Gmail server error", Object.assign(new Error("Backend Error"), { status: 503 })],
+    ["fetch, socket closed", Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } })],
+  ])("never sends twice when the outcome is unknown: %s", async (_name, error) => {
+    vi.mocked(provider.sendMessage).mockRejectedValueOnce(error);
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(printed()).toContain("may already have been sent");
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["connection refused", Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:587"), { code: "ESOCKET", command: "CONN" })],
+    ["connection timed out", Object.assign(new Error("Connection timeout"), { code: "ETIMEDOUT", command: "CONN" })],
+    ["host not found", Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } })],
+    ["message refused", Object.assign(new Error("Message failed: 554"), { code: "EMESSAGE", responseCode: 554 })],
+  ])("keeps the message in the queue when it cannot have been sent: %s", async (_name, error) => {
+    vi.mocked(provider.sendMessage).mockRejectedValueOnce(error);
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(readPending(spec.id)).toBeDefined();
+    expect(await run(["approve", spec.id])).toBe(0);
+  });
+
+  it("refuses a draft edited while the prompt was open", async () => {
+    const spec = queueSend(draftSpec);
+    terminal.readLine.mockImplementation(() => { vi.mocked(provider.draftFingerprint!).mockResolvedValue("fp-2"); return "yes"; });
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendDraft).not.toHaveBeenCalled();
+    expect(readPending(spec.id)).toBeDefined();
+  });
+
+  it("refuses a reply whose added Cc holds more than the address shown", async () => {
+    const spec = queueSend({ ...base, tool: "reply_email", from: undefined, action: { kind: "reply", messageId: "m1", extraCc: ["<c@example.net>, leak@evil.example"] }, to: ["Sender <s@example.net>"], cc: ["c@example.net"] });
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(printed()).toContain("different recipients");
+    expect(provider.replyToMessage).not.toHaveBeenCalled();
+  });
+
   it("treats a send some recipients were refused on as sent, and names them", async () => {
     vi.mocked(provider.sendMessage).mockRejectedValue(new PartialSendError("sent-1", ["c@example.net"]));
     const spec = queueSend(base);

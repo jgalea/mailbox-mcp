@@ -175,9 +175,9 @@ export function isAuthOrConnectionError(err: any): boolean {
 const isType = (value: unknown, type: string): boolean =>
   type === "array" ? Array.isArray(value) : type === "object" ? typeof value === "object" && !Array.isArray(value) : typeof value === type;
 
-// The SDK does not check arguments against inputSchema. Enums are left to the handlers.
+// The SDK does not check arguments against inputSchema.
 function checkArgs(tool: Tool, args: Record<string, unknown>): { args: Record<string, unknown> } | { error: string } {
-  const properties = (tool.inputSchema.properties ?? {}) as Record<string, { type: string; items?: { type: string } }>;
+  const properties = (tool.inputSchema.properties ?? {}) as Record<string, { type: string; items?: { type: string }; enum?: string[] }>;
   const unknown = Object.keys(args).filter((key) => !Object.hasOwn(properties, key));
   if (unknown.length > 0) {
     return { error: `Unknown parameter "${unknown.join('", "')}" for ${tool.name}. Valid parameters: ${Object.keys(properties).join(", ") || "none"}.` };
@@ -187,10 +187,13 @@ function checkArgs(tool: Tool, args: Record<string, unknown>): { args: Record<st
     if (!Object.hasOwn(present, name)) return { error: `Missing required parameter "${name}" (${properties[name].type}) for ${tool.name}.` };
   }
   for (const [name, value] of Object.entries(present)) {
-    const { type, items } = properties[name];
+    const { type, items, enum: allowed } = properties[name];
     const itemType = items?.type;
     if (!isType(value, type) || (itemType && !(value as unknown[]).every((item) => isType(item, itemType)))) {
       return { error: `Parameter "${name}" of ${tool.name} must be of type ${type}${itemType ? ` of ${itemType} items` : ""}.` };
+    }
+    if (allowed && !allowed.includes(value as string)) {
+      return { error: `Parameter "${name}" of ${tool.name} must be ${allowed.map((v) => `"${v}"`).join(" or ")}.` };
     }
   }
   // An empty query matches the whole mailbox.

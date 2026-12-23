@@ -50,7 +50,8 @@ export function authservIdFor(config: AccountConfig): string | undefined {
 // Splits an Authentication-Results value on its top-level semicolons, dropping
 // comments and the contents of quoted strings: a sender controls both (an
 // envelope address may be quoted), so neither may contribute a result.
-// Unbalanced quotes or parentheses make the header ambiguous: null.
+// Unbalanced quotes or parentheses, or a quote inside a comment, make the
+// header ambiguous: null.
 function resultSegments(value: string): string[] | null {
   let out = "";
   let quoted = false;
@@ -58,7 +59,11 @@ function resultSegments(value: string): string[] | null {
   for (let i = 0; i < value.length; i++) {
     const ch = value[i];
     if (ch === "\\" && (quoted || depth > 0)) i++;
-    else if (depth > 0) depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+    else if (depth > 0) {
+      // A quoted envelope address echoed in a comment can hold its own ")".
+      if (ch === '"') return null;
+      depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+    }
     else if (ch === '"') {
       quoted = !quoted;
       out += ch;

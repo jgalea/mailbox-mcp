@@ -1,4 +1,5 @@
 import { registerTool, lookupAccount } from "./registry.js";
+import { AttachmentNotFoundError } from "../providers/partial.js";
 import { markTainted } from "../security/taint.js";
 import { validateAttachmentPath } from "../security/validation.js";
 import { DEFAULT_DOWNLOAD_DIR, saveFile } from "../security/save-path.js";
@@ -20,9 +21,21 @@ registerTool(
   },
   async (args, ctx) => {
     const provider = await ctx.getProvider(args.account as string);
-    const result = await provider.downloadAttachment(args.message_id as string, args.attachment_id as string);
+    const taint = () => markTainted(args.account as string, lookupAccount(ctx, args.account as string), "download_attachment", `attachment from message ${args.message_id}`);
+    let result: Awaited<ReturnType<typeof provider.downloadAttachment>>;
+    try {
+      result = await provider.downloadAttachment(args.message_id as string, args.attachment_id as string);
+    } catch (err) {
+      if (!(err instanceof AttachmentNotFoundError)) throw err;
+      let text = `${err.message} The message has no attachments.`;
+      if (err.available.length) {
+        taint();
+        text = `${err.message} Available: ${ctx.fence.header(err.available.join("\n"), "filename")}`;
+      }
+      return { content: [{ type: "text", text }], isError: true };
+    }
     // Attachment content lands on disk outside the fence, so the lock treats it as untrusted content.
-    markTainted(args.account as string, lookupAccount(ctx, args.account as string), "download_attachment", `attachment from message ${args.message_id}`);
+    taint();
 
     validateAttachmentPath(result.filename);
     const filePath = saveFile((args.save_to as string) ?? DEFAULT_DOWNLOAD_DIR, result.filename, result.data);

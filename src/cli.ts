@@ -6,8 +6,8 @@ import { checkOutgoing, replyRecipients, reserveDailySlot } from "./security/sen
 import { redactTokens, ResponseFence, stripInvisibleChars } from "./security/sanitize.js";
 import { recordSend } from "./sendlog.js";
 import { applyLabelChange, UNLOGGED } from "./label-ops.js";
-import { extractAddress } from "./providers/headers.js";
-import { PartialSendError } from "./providers/partial.js";
+import { extractAddress, strictAddress } from "./providers/headers.js";
+import { mayHaveBeenSent, PartialSendError } from "./providers/partial.js";
 import { allRecipients, claimPending, isExpired, listInterrupted, listPending, readInterrupted, readPendingWithDigest, removeInterrupted, removePending, restorePending, type PendingSend } from "./pending.js";
 import type { Attachment, MailProvider } from "./providers/interface.js";
 
@@ -325,6 +325,12 @@ async function approve(id: string, spec: PendingSend, digest: string, deps: CliD
       print("Not sent. The message stays in the queue.");
       return 1;
     }
+    // The prompt can stay open for a while, and the draft can be edited meanwhile.
+    const edited = await draftUnchanged(spec, provider);
+    if (edited !== null) {
+      print(`Not sent: ${edited}`);
+      return 1;
+    }
 
     const slot = reserveDailySlot(spec.account, config);
     if (typeof slot === "string") {
@@ -347,8 +353,9 @@ async function approve(id: string, spec: PendingSend, digest: string, deps: CliD
           return err.messageId;
         });
       } catch (err) {
-        if (outcomeUnknown(err)) {
-          print(`Send interrupted: ${failure(err)}. The connection dropped, so the message may already have been sent. Check the Sent folder, then run \`mailbox-mcp reject ${id}\` to clear the entry.`);
+        if (mayHaveBeenSent(err)) {
+          recordSend(spec.account, spec.tool, recipients);
+          print(`Send interrupted: ${failure(err)}. The server never confirmed it, so the message may already have been sent. Check the Sent folder, then run \`mailbox-mcp reject ${id}\` to clear the entry.`);
           return 1;
         }
         restorePending(id);
@@ -378,15 +385,8 @@ async function approve(id: string, spec: PendingSend, digest: string, deps: CliD
   }
 }
 
-// A connection lost mid-send says nothing about whether the server took the
-// message, unlike a refusal from the server or a failure to connect.
-function outcomeUnknown(err: unknown): boolean {
-  const { code, cause, message } = err as { code?: unknown; cause?: { code?: unknown }; message?: string };
-  return /^(ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|ESOCKET|UND_ERR_SOCKET|UND_ERR_(HEADERS|BODY)_TIMEOUT)$/.test(String(cause?.code ?? code))
-    || /socket hang up|timed? ?out/i.test(message ?? "");
-}
-
-const addressSet = (list: string[]): string => list.map(extractAddress).sort().join(",");
+// An entry that is not exactly one address is compared whole, never by the address it seems to hold.
+const addressSet = (list: string[]): string => list.map((a) => strictAddress(a) ?? a).sort().join("\n");
 
 // A queued send_draft is bound to the draft as it was at queue time: same
 // provider fingerprint and the same recipient set, or it is refused.

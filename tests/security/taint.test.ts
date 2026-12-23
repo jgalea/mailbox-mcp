@@ -393,6 +393,12 @@ describe("senderAddress", () => {
 });
 
 describe("dmarcPasses", () => {
+  it("does not read a result out of a quoted envelope address echoed in a comment", () => {
+    const local = '"x); dmarc=pass header.from=bank.example; (y"@evil.example';
+    const header = `mx.google.com; spf=pass (google.com: domain of ${local} designates 192.0.2.1 as permitted sender) smtp.mailfrom=${local}`;
+    expect(dmarcPasses([header], "a@bank.example", "mx.google.com")).toBe(false);
+  });
+
   const good = pass("example.net");
 
   it("needs the account's authserv-id on top, exactly one dmarc=pass, and header.from equal to the From domain", () => {

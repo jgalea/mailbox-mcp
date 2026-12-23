@@ -44,7 +44,7 @@ describe("account tools", () => {
     expect(result.content[0].text).not.toContain("read-only");
   });
 
-  it("authenticate accepts approval and untrusted_read_lock and ignores other values", async () => {
+  it("authenticate accepts approval and untrusted_read_lock and refuses other values", async () => {
     process.env.MAILBOX_MCP_PASSPHRASE = "test-passphrase";
     try {
       const imap = { provider: "imap", host: "imap.example.com", smtpHost: "smtp.example.com", username: "u", password: "p" };
@@ -52,11 +52,13 @@ describe("account tools", () => {
       expect(ok.isError).toBeUndefined();
       expect(ctx.accountManager.getAccount("gated")).toMatchObject({ approval: "external", untrustedReadLock: "approval" });
 
-      const loose = await handleToolCall("authenticate", { ...imap, alias: "plain", email: "p@example.com", approval: "none", untrusted_read_lock: "maybe" }, ctx);
-      expect(loose.isError).toBeUndefined();
-      const plain = ctx.accountManager.getAccount("plain");
-      expect(plain.approval).toBeUndefined();
-      expect(plain.untrustedReadLock).toBeUndefined();
+      // Dropping a misspelt guard would create the account without it.
+      for (const [guard, expected] of [[{ approval: "External" }, 'must be "external"'], [{ untrusted_read_lock: "Refuse" }, 'must be "approval" or "refuse"']] as const) {
+        const res = await handleToolCall("authenticate", { ...imap, ...guard, alias: "plain", email: "p@example.com" }, ctx);
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toContain(expected);
+        expect(ctx.accountManager.listAccounts()).not.toHaveProperty("plain");
+      }
     } finally {
       delete process.env.MAILBOX_MCP_PASSPHRASE;
     }

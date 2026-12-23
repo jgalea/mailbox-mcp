@@ -588,7 +588,7 @@ describe("ImapProvider", () => {
     });
 
     await expect(provider.downloadAttachment("INBOX:12", "missing.pdf"))
-      .rejects.toThrow(/not found.*real\.pdf/i);
+      .rejects.toMatchObject({ message: 'Attachment "missing.pdf" not found.', available: ["real.pdf"] });
   });
 
   // Regression for #15: non-ASCII queries that return empty from the server

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { stripCRLF, validateNoSSRF } from "../security/validation.js";
 import { forwardBody } from "./forward.js";
 import { ensureReplyPrefix, ensureForwardPrefix, extractAddress, formatAddress, replyAddressList, replyAllRecipients, withoutAddressInName } from "./headers.js";
-import { changedBefore, withChanged } from "./partial.js";
+import { AttachmentNotFoundError, changedBefore, withChanged } from "./partial.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
@@ -728,7 +728,7 @@ export class JmapProvider implements MailProvider {
     const msg = await this.readMessage(messageId);
     const attachment = msg.attachments.find(a => a.id === attachmentId)
       ?? msg.attachments.find(a => a.filename === attachmentId);
-    if (!attachment) throw new Error(`Attachment ${attachmentId} not found`);
+    if (!attachment) throw new AttachmentNotFoundError(attachmentId, msg.attachments.map((a) => a.filename));
     const url = session.downloadUrl
       .replace("{accountId}", encodeURIComponent(session.accountId))
       .replace("{blobId}", encodeURIComponent(attachment.id))

@@ -5,7 +5,7 @@ import { stripCRLF } from "../security/validation.js";
 import { buildRawMimeMessage } from "./mime.js";
 import { forwardBody } from "./forward.js";
 import { ensureReplyPrefix, ensureForwardPrefix, formatAddress, replyAddressList, replyAllRecipients } from "./headers.js";
-import { changedBefore, PartialSendError, withChanged } from "./partial.js";
+import { AttachmentNotFoundError, changedBefore, PartialSendError, withChanged } from "./partial.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
@@ -653,9 +653,8 @@ export class ImapProvider implements MailProvider {
       if (!node) {
         const available = candidates
           .map((n) => attachmentFilename(n) ?? n.part)
-          .filter(Boolean)
-          .join(", ") || "(none)";
-        throw new Error(`Attachment "${attachmentId}" not found. Available: ${available}`);
+          .filter((name): name is string => !!name);
+        throw new AttachmentNotFoundError(attachmentId, available);
       }
 
       const partPath = node.part;

@@ -2,6 +2,7 @@ import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { buildRawMimeMessage } from "./mime.js";
 import { ensureReplyPrefix, ensureForwardPrefix, splitAddressList, extractAddress, replyAllRecipients, replyAddressList, withoutAddressInName } from "./headers.js";
+import { AttachmentNotFoundError } from "./partial.js";
 import { forwardBody, textToHtml } from "./forward.js";
 
 // Lightweight types matching the gmail_v1 shapes we use, to avoid importing
@@ -498,8 +499,7 @@ export class GmailProvider implements MailProvider {
     const attachments = extractAttachments(msg.data.payload!);
     const info = attachments.find((a) => a.id === attachmentId || a.filename === attachmentId);
     if (!info) {
-      const available = attachments.map((a) => a.filename).join(", ") || "(none)";
-      throw new Error(`Attachment "${attachmentId}" not found. Available filenames: ${available}`);
+      throw new AttachmentNotFoundError(attachmentId, attachments.map((a) => a.filename));
     }
     const res = await this.gmail.users.messages.attachments.get({ userId: "me", messageId, id: info.id });
     return { filename: info.filename, data: Buffer.from(res.data.data!, "base64url"), mimeType: info.mimeType };

@@ -1,14 +1,14 @@
 import { resolve } from "node:path";
-import { registerTool, lookupAccount, type ToolContext, type ToolResult } from "./registry.js";
+import { registerTool, lookupAccount, sanitizeErrorMessage, type ToolContext, type ToolResult } from "./registry.js";
 import { loadAttachments } from "../security/attachment-loader.js";
 import { checkOutgoing, replyRecipients, reserveDailySlot } from "../security/send-guard.js";
-import { stripFencing } from "../security/sanitize.js";
+import { redactTokens, stripFencing } from "../security/sanitize.js";
 import { isTainted } from "../security/taint.js";
 import { recordSend } from "../sendlog.js";
 import { queueSend, type PendingAttachment, type PendingReason, type PendingSend } from "../pending.js";
 import { ensureForwardPrefix, ensureReplyPrefix } from "../providers/headers.js";
 import { forwardBody } from "../providers/forward.js";
-import { PartialSendError } from "../providers/partial.js";
+import { mayHaveBeenSent, PartialSendError } from "../providers/partial.js";
 import type { Attachment, EmailMessage, MailProvider } from "../providers/interface.js";
 
 const sendCounts = new Map<string, { count: number; resetAt: number }>();
@@ -102,11 +102,20 @@ export async function deliver(ctx: ToolContext, out: { account: string; tool: st
   if (typeof slot === "string") return refuse(slot);
   try {
     let refused = "";
-    const id = await send().catch((err) => {
-      if (!(err instanceof PartialSendError)) throw err;
-      refused = `\n\n${err.message}`;
-      return err.messageId;
-    });
+    let id: string;
+    try {
+      id = await send();
+    } catch (err) {
+      if (err instanceof PartialSendError) {
+        id = err.messageId;
+        refused = `\n\n${err.message}`;
+      } else if (mayHaveBeenSent(err)) {
+        // Counted as sent: if it did go out, the daily limit has to know.
+        recordSend(out.account, out.tool, out.recipients);
+        ctx.clearProviderCache?.(out.account);
+        return refuse(`The server never confirmed this send, so the message may already have been sent. Do not send it again before checking the Sent folder. Cause: ${sanitizeErrorMessage((err as Error).message, redactTokens)}`);
+      } else throw err;
+    }
     const logged = recordSend(out.account, out.tool, out.recipients);
     const warning = logged ? "" : "\n\nThe message went out, do not send it again. Only writing it to the local send log failed; it still counts towards the daily limit until this server restarts.";
     return { content: [{ type: "text", text: `${out.done}. Message ID: ${id}${refused}${out.note ?? ""}${warning}` }] };

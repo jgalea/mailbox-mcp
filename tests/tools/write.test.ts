@@ -55,6 +55,27 @@ describe("write tools", () => {
 
   const sent = (p: MailProvider) => vi.mocked(p.sendMessage).mock.calls.length + vi.mocked(p.replyToMessage).mock.calls.length + vi.mocked(p.forwardMessage).mock.calls.length;
 
+  it("a send the server never confirmed warns against resending and counts towards the cap", async () => {
+    config.dailySendLimit = 1;
+    ctx.clearProviderCache = vi.fn();
+    vi.mocked(mockProvider.sendMessage).mockRejectedValue(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    const args = { account: "personal", to: ["test@example.net"], subject: "Hi", body: "Hello" };
+    const result = await handleToolCall("send_email", args, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/may already have been sent\. Do not send it again before checking the Sent folder/);
+    expect(ctx.clearProviderCache).toHaveBeenCalledWith("personal");
+    expect((await handleToolCall("send_email", args, ctx)).content[0].text).toContain("Daily send limit reached");
+    expect(mockProvider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("a send the server refused stays a plain error and does not count", async () => {
+    config.dailySendLimit = 1;
+    vi.mocked(mockProvider.sendMessage).mockRejectedValueOnce(Object.assign(new Error("Message failed: 554 rejected"), { code: "EMESSAGE", responseCode: 554 }));
+    const args = { account: "personal", to: ["test@example.net"], subject: "Hi", body: "Hello" };
+    expect((await handleToolCall("send_email", args, ctx)).content[0].text).toBe("Message failed: 554 rejected");
+    expect((await handleToolCall("send_email", args, ctx)).content[0].text).toContain("Email sent");
+  });
+
   it("send_email sends and returns message ID", async () => {
     const result = await handleToolCall("send_email", { account: "personal", to: ["test@example.net"], subject: "Hi", body: "Hello" }, ctx);
     expect(result.content[0].text).toContain("sent-msg-1");
