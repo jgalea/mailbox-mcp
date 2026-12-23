@@ -34,7 +34,7 @@ Giving a model access to a mailbox means giving it access to text written by str
 
 **Tool annotations.** All 49 tools carry MCP `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` annotations, so a client can auto-approve reads and always ask before anything that sends, deletes or changes settings.
 
-**Caps and a log.** At most 10 sends per minute and, by default, 100 per rolling 24 hours per account; the daily count is kept on disk and survives restarts. Every send through the server is recorded in `~/.mailbox-mcp/sends.jsonl` with its recipients, and every bulk label or trash operation in `transactions.jsonl` with an undo id.
+**Caps and a log.** At most 10 sends per minute and, by default, 100 per rolling 24 hours per account; the daily count is kept on disk and survives restarts. Every send through the server is recorded in `~/.mailbox-mcp/sends.jsonl` with its recipients, and every bulk label or trash operation in `transactions.jsonl` with an op id for `undo_bulk_op` (trash can be undone on Gmail).
 
 The three options below enforce limits outside the model instead of asking it to behave. All are off by default.
 
@@ -168,7 +168,7 @@ JMAP auto-discovers the API endpoint via `.well-known/jmap`. Credentials are enc
 | `bulk_modify` | Add/remove labels on every message matching a query (search-then-batch; `dry_run` supported) |
 | `bulk_trash` | Trash every message matching a query (`dry_run` supported) |
 | `list_recent_bulk_ops` | List recorded bulk operations from the transaction log |
-| `undo_bulk_op` | Reverse a recorded bulk operation against the exact ids it touched |
+| `undo_bulk_op` | Reverse a recorded bulk operation against the exact ids it touched (a `bulk_trash` on Gmail accounts) |
 | `count_unread_by_label` | Show unread message counts per label/folder |
 | `download_attachment` | Download an attachment |
 | `export_email` | Save a message as a `.eml` file |
@@ -220,7 +220,7 @@ Each entry in `~/.mailbox-mcp/accounts.json` can carry eight optional fields:
 
 | Field | Effect |
 |-------|--------|
-| `readOnly` | Every tool that isn't read-only refuses for this account with a clear error. Search, read, list and export still work. |
+| `readOnly` | Every tool that isn't read-only refuses for this account with a clear error, including the downloads and exports that write files to disk. Search, read and list still work. |
 | `draftsOnly` | `send_email`, `reply_email`, `forward_email` and `send_template` create a draft instead and say so; `send_draft` refuses. The allowlist still applies; the confirmations and daily cap don't, since nothing leaves. Takes precedence over `approval`. |
 | `allowedRecipients` | Exact addresses and `@domain` patterns (a domain pattern matches that domain only, not subdomains). Sends, replies, forwards and drafts to any other address are refused. |
 | `dailySendLimit` | Sends allowed per rolling 24 hours (default 100; `0` blocks all sending). Counted from `sends.jsonl`, so restarts don't reset it. |
@@ -286,7 +286,7 @@ How "new recipient" is decided: an address is known if this server has sent to i
 |-------|-------|----------------|
 | `core` | 19 | accounts, search, read, send, reply, forward, drafts, inbox summary (~2,900 tokens) |
 | `organize` | 9 | labels, star, archive, trash, modify |
-| `bulk` | 4 | query-wide modify/trash with dry-run and undo |
+| `bulk` | 4 | query-wide modify/trash with dry-run and undo (trash undo on Gmail) |
 | `attachments` | 3 | download attachments, export `.eml` |
 | `gmail-extras` | 14 | filters, templates, signatures, vacation, unsubscribe, send-as |
 

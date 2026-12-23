@@ -345,18 +345,28 @@ describe("untrustedReadLock", () => {
   });
 
   describe("no argument lifts the lock", () => {
-    it("confirm_new_recipient and confirm_external_forward do not bypass refuse", async () => {
+    it("made-up confirmations are refused outright", async () => {
+      await read();
+      for (const extra of ["confirm_external_forward", "confirm_untrusted_read", "approve"]) {
+        const result = await send({ confirm_new_recipient: true, [extra]: true });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(extra);
+      }
+      expect(provider.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("confirm_new_recipient does not bypass refuse", async () => {
       configs.personal = { provider: "gmail", email: "me@example.com", untrustedReadLock: "refuse" };
       await read();
-      const result = await send({ confirm_new_recipient: true, confirm_external_forward: true, confirm_untrusted_read: true, approve: true });
+      const result = await send({ confirm_new_recipient: true });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toMatch(/No argument lifts this/);
       expect(provider.sendMessage).not.toHaveBeenCalled();
     });
 
-    it("nor do they bypass approval routing", async () => {
+    it("nor does it bypass approval routing", async () => {
       await read();
-      const result = await send({ confirm_new_recipient: true, confirm_external_forward: true, confirm_untrusted_read: true });
+      const result = await send({ confirm_new_recipient: true });
       expect(result.content[0].text).toMatch(/Queued for approval/);
       expect(provider.sendMessage).not.toHaveBeenCalled();
     });

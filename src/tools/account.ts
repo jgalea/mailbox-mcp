@@ -100,9 +100,11 @@ registerTool(
     }
 
     if (provider === "gmail") {
-      ctx.accountManager.addAccount(alias, { provider: "gmail", email, ...guards });
+      const config = { provider: "gmail" as const, email, ...guards };
+      ctx.accountManager.assertCanAdd(alias, config);
       const { authenticateGmail } = await import("../auth/gmail-oauth.js");
       await authenticateGmail(ctx.accountManager.getConfigDir(), alias);
+      ctx.accountManager.addAccount(alias, config);
       return { content: [{ type: "text", text: `Gmail account "${alias}" (${email}) authenticated successfully.` }] };
     }
 
@@ -201,7 +203,7 @@ registerTool(
     const account = ctx.accountManager.getAccount(alias);
     if (account.provider !== "gmail") {
       return {
-        content: [{ type: "text", text: `reauth is Gmail-only. Account "${alias}" is ${account.provider}; re-run authenticate to rotate its credentials.` }],
+        content: [{ type: "text", text: `reauth is Gmail-only. Account "${alias}" is ${account.provider}; to rotate its credentials, remove it with remove_account and add it again with authenticate.${hasGuards(account) ? " It has safety settings, so remove it by editing accounts.json and restart the server first." : ""}` }],
         isError: true,
       };
     }

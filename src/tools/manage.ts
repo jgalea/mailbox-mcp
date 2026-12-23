@@ -1,6 +1,6 @@
 import { registerTool, lookupAccount, readOnlyRefusal } from "./registry.js";
-import { applyLabelChange } from "../label-ops.js";
-import { recordTransaction, listTransactions, findTransaction, markReversed } from "../transactions.js";
+import { applyInChunks, applyLabelChange, UNLOGGED } from "../label-ops.js";
+import { listTransactions, findTransaction, markReversed } from "../transactions.js";
 
 registerTool(
   { name: "list_labels", description: "List all labels (Gmail) or folders (IMAP) for an account",
@@ -58,7 +58,7 @@ registerTool(
   async (args, ctx) => {
     const provider = await ctx.getProvider(args.account as string);
     const tx = await applyLabelChange(provider, args.account as string, args.message_ids as string[], (args.add_labels as string[]) ?? [], (args.remove_labels as string[]) ?? [], "batch_modify_emails");
-    return { content: [{ type: "text", text: `${tx.message_ids.length} messages updated. Reversible via undo_bulk_op id=${tx.id}` }] };
+    return { content: [{ type: "text", text: `${(args.message_ids as string[]).length} messages updated. ${tx.id ? `Reversible via undo_bulk_op id=${tx.id}` : UNLOGGED}` }] };
   }
 );
 
@@ -76,7 +76,7 @@ registerTool(
 );
 
 registerTool(
-  { name: "bulk_trash", description: "Trash all messages matching a query. Paginates the search and batch-trashes the IDs in one call. Use dry_run to see the count before committing. Useful for label cleanups (e.g. trash everything in 'Newsletters' or older than 90 days).",
+  { name: "bulk_trash", description: "Trash all messages matching a query. Paginates the search and batch-trashes the IDs in one call. Use dry_run to see the count before committing. Useful for label cleanups (e.g. trash everything in 'Newsletters' or older than 90 days). undo_bulk_op can reverse it on Gmail accounts.",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Account alias" },
       query: { type: "string", description: "Search query (Gmail syntax for Gmail accounts, e.g. 'label:Meetups' or 'from:noreply@example.com older_than:30d')" },
@@ -97,17 +97,19 @@ registerTool(
     if (ids.length === 0) {
       return { content: [{ type: "text", text: "No messages matched the query." }] };
     }
-    await provider.trashMessages(ids);
-    const tx = recordTransaction({
+    const undoable = provider.type === "gmail";
+    const tx = await applyInChunks(ids, {
       account: args.account as string,
       tool: "bulk_trash",
       query: args.query as string,
       folder: args.folder as string | undefined,
       add_labels: ["TRASH"],
       remove_labels: [],
-      message_ids: ids,
-    });
-    return { content: [{ type: "text", text: `${ids.length} messages trashed. Reversible via undo_bulk_op id=${tx.id}` }] };
+    }, (chunk) => provider.trashMessages(chunk), undoable);
+    const note = undoable
+      ? (tx.id ? `Reversible via undo_bulk_op id=${tx.id}` : UNLOGGED)
+      : `The mail is in the Trash folder; undo_bulk_op cannot restore it on ${provider.type.toUpperCase()} accounts.`;
+    return { content: [{ type: "text", text: `${ids.length} messages trashed. ${note}` }] };
   }
 );
 
@@ -142,7 +144,7 @@ registerTool(
     }
     const tx = await applyLabelChange(provider, args.account as string, ids, add, remove, "bulk_modify", args.query as string, args.folder as string | undefined);
     const summary = [add.length ? `added [${add.join(", ")}]` : null, remove.length ? `removed [${remove.join(", ")}]` : null].filter(Boolean).join(" and ");
-    return { content: [{ type: "text", text: `${ids.length} messages updated — ${summary}. Reversible via undo_bulk_op id=${tx.id}` }] };
+    return { content: [{ type: "text", text: `${ids.length} messages updated: ${summary}. ${tx.id ? `Reversible via undo_bulk_op id=${tx.id}` : UNLOGGED}` }] };
   }
 );
 
@@ -165,7 +167,7 @@ registerTool(
 );
 
 registerTool(
-  { name: "undo_bulk_op", description: "Reverse a previously recorded bulk_modify, bulk_trash or batch_modify_emails by replaying the inverse label change against the exact ids that were touched. Find the op id from list_recent_bulk_ops. Idempotent on already-reversed ops (refuses to re-reverse).",
+  { name: "undo_bulk_op", description: "Reverse a previously recorded bulk_modify, bulk_trash or batch_modify_emails by replaying the inverse label change against the exact ids that were touched. Find the op id from list_recent_bulk_ops. A bulk_trash can only be undone on Gmail accounts. Idempotent on already-reversed ops (refuses to re-reverse).",
     inputSchema: { type: "object" as const, properties: {
       op_id: { type: "string", description: "The op id from list_recent_bulk_ops." },
     }, required: ["op_id"] } },
@@ -175,6 +177,9 @@ registerTool(
     if (tx.reversed_at) return { content: [{ type: "text", text: `Op ${tx.id} was already reversed at ${tx.reversed_at}.` }], isError: true };
     if (lookupAccount(ctx, tx.account)?.readOnly) return readOnlyRefusal(tx.account);
     const provider = await ctx.getProvider(tx.account);
+    if (tx.tool === "bulk_trash" && provider.type !== "gmail") {
+      return { content: [{ type: "text", text: `Cannot undo op ${tx.id}: trash can only be undone on Gmail. The ${tx.message_ids.length} messages are in the Trash folder of "${tx.account}"; move them back with a mail client.` }], isError: true };
+    }
     // Inverse: swap add and remove. bulk_trash recorded add=["TRASH"]; undo removes TRASH.
     await provider.batchModifyLabels(tx.message_ids, tx.remove_labels, tx.add_labels);
     markReversed(tx.id, "undo_bulk_op");

@@ -56,10 +56,17 @@ export function recordTransaction(rec: Omit<TransactionRecord, "id" | "ts">): Tr
   return full;
 }
 
+// Newest file first: ids stay usable after rotation.
+function logFiles(): string[] {
+  return [logPath(), logPath() + ".old"].filter((path) => existsSync(path));
+}
+
+function readLines(path: string): string[] {
+  return readFileSync(path, "utf-8").split("\n").filter(Boolean);
+}
+
 export function listTransactions(opts: { account?: string; limit?: number } = {}): TransactionRecord[] {
-  const path = logPath();
-  if (!existsSync(path)) return [];
-  const lines = readFileSync(path, "utf-8").split("\n").filter(Boolean);
+  const lines = logFiles().reverse().flatMap(readLines);
   const records: TransactionRecord[] = [];
   for (const line of lines) {
     try {
@@ -76,9 +83,7 @@ export function listTransactions(opts: { account?: string; limit?: number } = {}
 }
 
 export function findTransaction(id: string): TransactionRecord | undefined {
-  const path = logPath();
-  if (!existsSync(path)) return undefined;
-  const lines = readFileSync(path, "utf-8").split("\n").filter(Boolean);
+  const lines = logFiles().reverse().flatMap(readLines);
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const r = JSON.parse(lines[i]) as TransactionRecord;
@@ -89,11 +94,10 @@ export function findTransaction(id: string): TransactionRecord | undefined {
 }
 
 export function markReversed(id: string, reversedBy: string): void {
-  const path = logPath();
-  if (!existsSync(path)) return;
-  const lines = readFileSync(path, "utf-8").split("\n").filter(Boolean);
+  const path = logFiles().find((file) => readLines(file).some((line) => line.includes(`"id":"${id}"`)));
+  if (!path) return;
   const updated: string[] = [];
-  for (const line of lines) {
+  for (const line of readLines(path)) {
     try {
       const r = JSON.parse(line) as TransactionRecord;
       if (r.id === id) {

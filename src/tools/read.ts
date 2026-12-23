@@ -25,7 +25,7 @@ registerTool(
     );
     if (results.length === 0) return { content: [{ type: "text", text: "No messages found." }] };
     const f = ctx.fence;
-    const lines = results.map((m) => `**${m.id}** | ${f.sender(m)} | ${f.content(m.subject, "subject")}\n  ${f.content(m.snippet)} (${f.header(m.date, "date")})`);
+    const lines = results.map((m) => `**${m.id}**${m.threadId ? ` (thread ${m.threadId})` : ""} | ${f.sender(m)} | ${f.content(m.subject, "subject")}\n  ${f.content(m.snippet)} (${f.header(m.date, "date")})`);
     return { content: [{ type: "text", text: lines.join("\n\n") }] };
   }
 );
@@ -48,6 +48,7 @@ registerTool(
     const msg = await provider.readMessage(args.message_id as string);
     const f = ctx.fence;
     const text = [
+      msg.threadId ? `**Thread ID:** ${msg.threadId}` : "",
       `**From:** ${f.sender(msg)}`, `**To:** ${f.header(msg.to.join(", "), "to")}`,
       msg.cc.length ? `**Cc:** ${f.header(msg.cc.join(", "), "cc")}` : "",
       `**Subject:** ${f.content(msg.subject, "subject")}`, `**Date:** ${f.header(msg.date, "date")}`,

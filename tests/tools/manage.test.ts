@@ -12,6 +12,7 @@ const TX_TMP = mkdtempSync(join(tmpdir(), "mailbox-mcp-test-"));
 process.env.MAILBOX_MCP_LOG_DIR = TX_TMP;
 
 import "../../src/tools/manage.js";
+import { findTransaction, recordTransaction } from "../../src/transactions.js";
 
 function createMockProvider(): MailProvider {
   return {
@@ -117,6 +118,21 @@ describe("manage tools", () => {
     expect(result.isError).toBe(true);
   });
 
+  it("bulk_trash with a mistyped query parameter is refused before anything is searched", async () => {
+    const result = await handleToolCall("bulk_trash", { account: "personal", q: "from:newsletter@example.com" }, ctx);
+    expect(result.content[0].text).toContain('Unknown parameter "q" for bulk_trash. Valid parameters: account, query');
+    expect(mockProvider.findMessageIds).not.toHaveBeenCalled();
+    expect(mockProvider.trashMessages).not.toHaveBeenCalled();
+  });
+
+  it("bulk_trash and bulk_modify refuse an empty query", async () => {
+    for (const [name, args] of [["bulk_trash", { query: "" }], ["bulk_modify", { query: "  ", remove_labels: ["INBOX"] }]] as const) {
+      const result = await handleToolCall(name, { account: "personal", ...args }, ctx);
+      expect(result.content[0].text, name).toContain("must not be empty");
+    }
+    expect(mockProvider.findMessageIds).not.toHaveBeenCalled();
+  });
+
   it("bulk_modify forwards folder and max into the search", async () => {
     (mockProvider.findMessageIds as any).mockResolvedValue(["x"]);
     await handleToolCall("bulk_modify", { account: "personal", query: "older_than:90d", folder: "Updates", max: 1000, remove_labels: ["INBOX"] }, ctx);
@@ -172,6 +188,22 @@ describe("transaction log and undo", () => {
     expect(mockProvider.batchModifyLabels).toHaveBeenLastCalledWith(["t1", "t2"], [], ["TRASH"]);
   });
 
+  it("bulk_trash outside Gmail does not offer undo, and undo_bulk_op refuses, old records included", async () => {
+    const imap = { ...mockProvider, type: "imap" } as MailProvider;
+    ctx.getProvider = vi.fn().mockReturnValue(imap);
+    (imap.findMessageIds as any).mockResolvedValue(["t1", "t2"]);
+    const trashed = await handleToolCall("bulk_trash", { account: "personal", query: "x" }, ctx);
+    expect(trashed.content[0].text).toContain("in the Trash folder");
+    expect(trashed.content[0].text).not.toContain("Reversible");
+
+    const old = recordTransaction({ account: "personal", tool: "bulk_trash", query: "x", add_labels: ["TRASH"], remove_labels: [], message_ids: ["t1", "t2"] });
+    const undo = await handleToolCall("undo_bulk_op", { op_id: old.id }, ctx);
+    expect(undo.isError).toBe(true);
+    expect(undo.content[0].text).toContain("Trash folder");
+    expect(imap.batchModifyLabels).not.toHaveBeenCalled();
+    expect(findTransaction(old.id)?.reversed_at).toBeUndefined();
+  });
+
   it("undo_bulk_op refuses to re-reverse an already-reversed op", async () => {
     (mockProvider.findMessageIds as any).mockResolvedValue(["m1"]);
     const result = await handleToolCall("bulk_modify", { account: "personal", query: "x", remove_labels: ["INBOX"] }, ctx);
@@ -224,6 +256,11 @@ describe("sanitizeErrorMessage", () => {
     expect(result).not.toContain("/var/app/");
     expect(result).toContain("[REDACTED]");
     expect(result).toContain("[path]/");
+  });
+
+  it("leaves nested label names intact", () => {
+    const msg = 'No label named "Clients/Acme". Existing: Clients/Acme/2026';
+    expect(sanitizeErrorMessage(msg, redactTokens)).toBe(msg);
   });
 
   it("leaves normal error messages unchanged", () => {

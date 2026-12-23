@@ -85,6 +85,8 @@ describe("read-only accounts", () => {
       ["create_draft", { account: "ro", to: ["a@example.com"], subject: "s", body: "b" }],
       ["bulk_trash", { account: "ro", query: "x" }],
       ["create_filter", { account: "ro", from: "x" }],
+      ["export_email", { account: "ro", message_id: "m1" }],
+      ["export_thread", { account: "ro", thread_id: "t1" }],
     ] as const) {
       const result = await handleToolCall(name, args as any, ctx);
       expect(result.isError, name).toBe(true);

@@ -158,6 +158,8 @@ export interface MailProvider {
   exportMessage(messageId: string): Promise<ExportedMessage>;
   messagesSince(since: string, folder?: string, maxResults?: number): Promise<EmailSummary[]>;
 
+  /** Every address the account sends as, aliases included. */
+  ownAddresses?(): Promise<string[]>;
   /** Whether any message on the account was sent to or received from `address`. Used by the new-recipient check. */
   hasCorrespondedWith?(address: string): Promise<boolean>;
   /** To/Cc/Bcc of an existing draft, so send_draft can run the recipient guards. */

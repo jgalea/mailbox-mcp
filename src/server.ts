@@ -12,7 +12,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { AccountManager } from "./accounts.js";
 import { createProvider } from "./provider-factory.js";
-import { activeProfile, getAllToolDefinitions, handleToolCall, type ToolProfile } from "./tools/registry.js";
+import { activeProfile, getAllToolDefinitions, handleToolCall, isAuthOrConnectionError, type ToolProfile } from "./tools/registry.js";
 import type { MailProvider } from "./providers/interface.js";
 import { redactTokens } from "./security/sanitize.js";
 
@@ -113,23 +113,27 @@ const server = new Server(
 );
 
 const accountManager = new AccountManager();
-const providerCache = new Map<string, MailProvider>();
+const providerCache = new Map<string, Promise<MailProvider>>();
 
 async function getProvider(alias: string): Promise<MailProvider> {
   const cached = providerCache.get(alias);
   if (cached) return cached;
 
-  const provider = await createProvider(alias, accountManager.getAccount(alias), accountManager.getConfigDir(), {
+  // The promise is cached so parallel first calls share one connection.
+  const pending: Promise<MailProvider> = createProvider(alias, accountManager.getAccount(alias), accountManager.getConfigDir(), {
     // Evict the cached provider so the next tool call opens a fresh connection.
     onImapClose: () => {
-      if (providerCache.get(alias) === provider) {
+      if (providerCache.get(alias) === pending) {
         providerCache.delete(alias);
         console.error(`IMAP connection closed for "${alias}"; will reconnect on next request`);
       }
     },
   });
-  providerCache.set(alias, provider);
-  return provider;
+  providerCache.set(alias, pending);
+  pending.catch(() => {
+    if (providerCache.get(alias) === pending) providerCache.delete(alias);
+  });
+  return pending;
 }
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -165,17 +169,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return { content: [{ type: "text" as const, text: `Error: ${redactTokens(String(err.message ?? err))}` }], isError: true };
   }
 });
-
-function isAuthOrConnectionError(err: any): boolean {
-  const code = err?.code ?? err?.response?.status;
-  if (code === 401 || code === 403) return true;
-  const codeStr = typeof err?.code === "string" ? err.code : "";
-  if (codeStr === "NoConnection" || codeStr === "ECONNRESET" || codeStr === "EPIPE") return true;
-  const msg = String(err?.message ?? "");
-  return msg.includes("invalid_grant")
-    || msg.includes("Token has been expired")
-    || msg.includes("Invalid Credentials");
-}
 
 // Prevent crashes from unhandled rejections (e.g. expired tokens, network errors)
 process.on("unhandledRejection", (err) => {
