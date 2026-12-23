@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { stripCRLF, validateNoSSRF } from "../security/validation.js";
 import { forwardBody } from "./forward.js";
-import { ensureReplyPrefix, ensureForwardPrefix, extractAddress, replyAllRecipients } from "./headers.js";
+import { ensureReplyPrefix, ensureForwardPrefix, extractAddress, formatAddress, replyAddressList, replyAllRecipients } from "./headers.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
@@ -125,7 +125,7 @@ function toMessage(e: any): EmailMessage {
     ...toSummary(e),
     cc: formatJmapAddresses(e.cc),
     bcc: formatJmapAddresses(e.bcc),
-    replyTo: formatJmapAddress(e.replyTo?.[0]) || undefined,
+    replyTo: formatJmapAddresses(e.replyTo).join(", ") || undefined,
     body: decoded.text,
     bodyIsHtml: decoded.html || undefined,
     attachments: (e.attachments ?? []).map((a: any) => ({
@@ -138,8 +138,7 @@ function toMessage(e: any): EmailMessage {
 }
 
 function formatJmapAddress(addr: JmapAddress | undefined): string {
-  if (!addr) return "";
-  return addr.name ? `${addr.name} <${addr.email}>` : addr.email;
+  return addr?.email ? formatAddress(addr.name, addr.email) : "";
 }
 
 function formatJmapAddresses(addrs: JmapAddress[] | undefined): string[] {
@@ -577,7 +576,7 @@ export class JmapProvider implements MailProvider {
     const email = await this.fetchEmail(messageId);
     const original = toMessage(email);
     const replyAddress = original.replyTo || original.from;
-    let to = [replyAddress];
+    let to = replyAddressList(replyAddress);
     let cc = options?.cc;
     if (options?.replyAll) {
       const all = replyAllRecipients(replyAddress, original.to, original.cc, [this.email, ...(options.from ? [options.from] : [])]);

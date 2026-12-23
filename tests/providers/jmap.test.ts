@@ -962,6 +962,12 @@ describe("JmapProvider reading", () => {
     expect(out.content[0].text).toContain("Hi");
     expect(out.content[0].text).not.toContain("SECRET");
   });
+  it("quotes a sender name containing a comma and replies to every Reply-To address", async () => {
+    incoming({ from: [{ name: "Smith, John", email: "john@example.org" }], replyTo: [{ name: "Smith, John", email: "john@example.org" }, { name: null, email: "team@example.org" }] });
+    expect((await provider.readMessage("m1")).from).toBe('"Smith, John" <john@example.org>');
+    const id = await provider.replyToMessage("m1", "ok");
+    expect(server.emails.get(id).to).toEqual([{ name: "Smith, John", email: "john@example.org" }, { email: "team@example.org" }]);
+  });
   it("forwards an HTML-only message as HTML, not raw tags in a plain body", async () => {
     incoming({ textBody: [{ partId: "h", type: "text/html" }], htmlBody: [{ partId: "h", type: "text/html" }], bodyValues: { h: { value: "<p>Hello</p>" } } });
     const id = await provider.forwardMessage("m1", ["b@example.org"]);

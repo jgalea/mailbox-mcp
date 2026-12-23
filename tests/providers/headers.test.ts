@@ -4,6 +4,7 @@ import {
   ensureForwardPrefix,
   splitAddressList,
   replyAllRecipients,
+  strictAddress,
 } from "../../src/providers/headers.js";
 
 describe("ensureReplyPrefix", () => {
@@ -83,5 +84,36 @@ describe("replyAllRecipients", () => {
     const r = replyAllRecipients("me@example.com", [], [], ["me@example.com"]);
     expect(r.to).toEqual(["me@example.com"]);
     expect(r.cc).toEqual([]);
+  });
+});
+
+describe("replyAllRecipients with awkward headers", () => {
+  it("splits a multi-address Reply-To", () => {
+    const r = replyAllRecipients("a@example.com, Team <team@example.com>", ["team@example.com"], [], []);
+    expect(r.to).toEqual(["a@example.com", "Team <team@example.com>"]);
+  });
+
+  it("drops entries without an address", () => {
+    const r = replyAllRecipients("a@example.com", ["undisclosed-recipients:;"], ["Nobody"], []);
+    expect(r).toEqual({ to: ["a@example.com"], cc: [] });
+  });
+
+  it("throws when there is no usable reply address", () => {
+    expect(() => replyAllRecipients("", ["b@example.com"], [], [])).toThrow(/no usable Reply-To or From/);
+  });
+});
+
+describe("strictAddress display names containing @", () => {
+  it.each(['"a@example.com" <a@example.com>', "A@Example.com <a@example.com>"])("accepts %s", (raw) => {
+    expect(strictAddress(raw)).toBe("a@example.com");
+  });
+
+  it.each([
+    '"a@example.net" <b@example.org>',
+    '"a@example.com via list" <a@example.com>',
+    '"a@example.com" <a@example.com> x@example.net',
+    '"<a@example.com>" <a@example.com>',
+  ])("still refuses %s", (raw) => {
+    expect(strictAddress(raw)).toBeNull();
   });
 });

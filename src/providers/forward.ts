@@ -2,7 +2,7 @@ import type { EmailMessage } from "./interface.js";
 
 const SEPARATOR = "---------- Forwarded message ----------";
 
-function textToHtml(text: string): string {
+export function textToHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r?\n/g, "<br>\n");
 }
 

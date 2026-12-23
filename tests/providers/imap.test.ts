@@ -963,6 +963,11 @@ describe("ImapProvider reading", () => {
     const msg = await make(imap).readMessage("INBOX:4");
     expect({ body: msg.body, names: msg.attachments.map((a) => a.filename) }).toEqual({ body: "", names: ["scan.pdf"] });
   });
+  it("replies to every address in a multi-address Reply-To", async () => {
+    const smtp = smtpMock();
+    await make(reader({ type: "text/plain" }, { TEXT: "x" }, env({ replyTo: [{ name: "Smith, John", address: "john@example.com" }, { name: "", address: "team@example.com" }] })), smtp).replyToMessage("INBOX:4", "ok");
+    expect(smtp.sendMail.mock.calls[0][0].to).toBe('"Smith, John" <john@example.com>, team@example.com');
+  });
   it("forwarding an HTML-only message sends it as HTML, not raw tags in a plain body", async () => {
     const smtp = smtpMock();
     await make(reader({ type: "text/html" }, { TEXT: "<p>Hello</p>" }), smtp).forwardMessage("INBOX:4", ["b@example.com"], { message: "1 < 2" });

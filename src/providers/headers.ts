@@ -47,7 +47,10 @@ export function strictAddress(raw: string): string | null {
     const match = angled[0];
     address = match[1].trim();
     const display = part.slice(0, match.index) + part.slice(match.index! + match[0].length);
-    if (/[<>@]/.test(display)) return null;
+    if (/[<>]/.test(display)) return null;
+    // Some clients name a contact after its own address, which reads one way only.
+    const name = display.trim().replace(/^"(.*)"$/, "$1");
+    if (name.includes("@") && name.toLowerCase() !== address.toLowerCase()) return null;
   }
   if (!ADDR_SPEC.test(address)) return null;
   return address.toLowerCase();
@@ -88,15 +91,32 @@ export function splitAddressList(raw: string): string[] {
   return out;
 }
 
+// Providers hand back display names unquoted, where a comma or @ would read as
+// a second address.
+export function formatAddress(name: string | undefined, address: string): string {
+  if (!name || name.toLowerCase() === address.toLowerCase()) return address;
+  const phrase = /[()<>[\]:;@\\,."]/.test(name) ? `"${name.replace(/[\\"]/g, "\\$&")}"` : name;
+  return `${phrase} <${address}>`;
+}
+
+const hasAddress = (a: string) => extractAddress(a).includes("@");
+
+export function replyAddressList(replyAddress: string): string[] {
+  const addresses = splitAddressList(replyAddress).filter(hasAddress);
+  if (addresses.length === 0) throw new Error("Cannot reply: the message has no usable Reply-To or From address.");
+  return addresses;
+}
+
 export function replyAllRecipients(replyAddress: string, to: string[], cc: string[], self: string[]): { to: string[]; cc: string[] } {
+  const replyTo = replyAddressList(replyAddress);
   const own = new Set(self.map((a) => extractAddress(a)));
   const seen = new Set<string>();
   const keep = (list: string[]) => list.filter((a) => {
     const key = extractAddress(a);
-    if (!key || own.has(key) || seen.has(key)) return false;
+    if (!hasAddress(a) || own.has(key) || seen.has(key)) return false;
     seen.add(key);
     return true;
   });
-  const primary = keep([replyAddress, ...to].filter(Boolean));
-  return { to: primary.length ? primary : [replyAddress], cc: keep(cc) };
+  const primary = keep([...replyTo, ...to]);
+  return { to: primary.length ? primary : replyTo, cc: keep(cc) };
 }

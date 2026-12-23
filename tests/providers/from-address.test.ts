@@ -164,3 +164,15 @@ describe("GmailProvider send-as validation", () => {
     expect(raw).toContain("From: alias@example.com");
   });
 });
+
+describe("GmailProvider send-as cache", () => {
+  it("accepts an alias verified after the first check, without a restart", async () => {
+    const g = createMockGmail();
+    g.users.settings.sendAs.list
+      .mockResolvedValueOnce(sendAsList({ email: "new@example.com", pending: true }))
+      .mockResolvedValue(sendAsList({ email: "new@example.com" }));
+    const p = new GmailProvider(g as any);
+    await expect(p.assertCanSendAs("new@example.com")).rejects.toThrow(/Cannot send as/);
+    await expect(p.assertCanSendAs("new@example.com")).resolves.toBeUndefined();
+  });
+});

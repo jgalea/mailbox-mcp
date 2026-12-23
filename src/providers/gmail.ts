@@ -1,7 +1,8 @@
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { buildRawMimeMessage } from "./mime.js";
-import { ensureReplyPrefix, ensureForwardPrefix, splitAddressList, extractAddress, replyAllRecipients } from "./headers.js";
+import { ensureReplyPrefix, ensureForwardPrefix, splitAddressList, extractAddress, replyAllRecipients, replyAddressList } from "./headers.js";
+import { forwardBody, textToHtml } from "./forward.js";
 
 // Lightweight types matching the gmail_v1 shapes we use, to avoid importing
 // the massive googleapis type definitions (which add ~2min to tsc builds).
@@ -33,7 +34,12 @@ function getHeader(headers: GmailMessagePartHeader[] | undefined, name: string):
   return headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? "";
 }
 
-const LABEL_ID_PATTERN = /^(Label_\d+|[A-Z][A-Z0-9_]*)$/;
+const LABEL_ID_PATTERN = /^(Label_\d+|INBOX|SENT|DRAFT|TRASH|SPAM|UNREAD|STARRED|IMPORTANT|CHAT|CATEGORY_(PERSONAL|SOCIAL|PROMOTIONS|UPDATES|FORUMS))$/;
+
+// Gmail's search syntax writes a space in a label name as a hyphen.
+function labelTerm(folder: string): string {
+  return `label:${folder.trim().replace(/\s+/g, "-")}`;
+}
 
 function* chunkIds(ids: string[], size: number): Generator<string[]> {
   for (let i = 0; i < ids.length; i += size) yield ids.slice(i, i + size);
@@ -44,24 +50,18 @@ interface DecodedBody {
   html: boolean;
 }
 
-function decodeBody(payload: GmailMessagePart): DecodedBody {
-  if (payload.body?.data) {
-    return {
-      text: Buffer.from(payload.body.data, "base64url").toString("utf-8"),
-      html: (payload.mimeType ?? "").toLowerCase().startsWith("text/html"),
-    };
+function decodeBody(payload: GmailMessagePart, root = true): DecodedBody {
+  const type = (payload.mimeType ?? "").toLowerCase();
+  const isText = type === "text/plain" || type === "text/html";
+  if (!root && payload.filename) return { text: "", html: false };
+  if (payload.body?.data && (root || isText)) {
+    return { text: Buffer.from(payload.body.data, "base64url").toString("utf-8"), html: type.startsWith("text/html") };
   }
-  if (payload.parts) {
-    const textPart = payload.parts.find((p) => p.mimeType === "text/plain");
-    if (textPart) return decodeBody(textPart);
-    const htmlPart = payload.parts.find((p) => p.mimeType === "text/html");
-    if (htmlPart) return decodeBody(htmlPart);
-    for (const part of payload.parts) {
-      const nested = decodeBody(part);
-      if (nested.text) return nested;
-    }
-  }
-  return { text: "", html: false };
+  const found = (payload.parts ?? []).map((p) => decodeBody(p, false)).filter((d) => d.text.trim());
+  if (found.length === 0) return { text: "", html: false };
+  if (type === "multipart/alternative") return found.find((d) => !d.html) ?? found[0];
+  const html = found.some((d) => d.html);
+  return { text: found.map((d) => (html && !d.html ? textToHtml(d.text) : d.text)).join("\n"), html };
 }
 
 function extractAttachments(payload: GmailMessagePart): AttachmentInfo[] {
@@ -180,20 +180,30 @@ export class GmailProvider implements MailProvider {
    * Pending (unverified) aliases are rejected; Gmail will not send as them.
    */
   async assertCanSendAs(from: string): Promise<void> {
-    if (!this.sendAsCache) {
-      const res = await this.gmail.users.settings.sendAs.list({ userId: "me" });
-      const addresses: string[] = (res.data.sendAs ?? [])
-        .filter((a: any) => a.verificationStatus !== "pending")
-        .map((a: any) => String(a.sendAsEmail).toLowerCase());
-      this.sendAsCache = addresses;
-    }
-    const allowed: string[] = this.sendAsCache;
     const address = extractAddress(from);
+    let allowed = this.sendAsCache;
+    // An alias can be verified while the server is running, so a miss refetches.
+    if (!allowed?.includes(address)) allowed = await this.loadSendAs();
     if (!allowed.includes(address)) {
       throw new Error(
         `Cannot send as "${address}". Verified send-as addresses on this account: ${allowed.join(", ")}.`,
       );
     }
+  }
+
+  private async loadSendAs(): Promise<string[]> {
+    const res = await this.gmail.users.settings.sendAs.list({ userId: "me" });
+    const addresses: string[] = (res.data.sendAs ?? [])
+      .filter((a: any) => a.verificationStatus !== "pending")
+      .map((a: any) => String(a.sendAsEmail).toLowerCase());
+    this.sendAsCache = addresses;
+    return addresses;
+  }
+
+  async ownAddresses(): Promise<string[]> {
+    const profile = await this.gmail.users.getProfile({ userId: "me" });
+    const aliases = this.sendAsCache ?? await this.loadSendAs().catch(() => []);
+    return [profile.data.emailAddress, ...aliases].filter((a): a is string => !!a);
   }
 
   async searchMessages(query: string, maxResults: number = 20, folder?: string): Promise<EmailSummary[]> {
@@ -208,15 +218,21 @@ export class GmailProvider implements MailProvider {
       while (true) {
         const i = cursor++;
         if (i >= messages.length) return;
-        const full = await this.withQuotaRetry<any>(() => this.gmail.users.messages.get({
-          userId: "me", id: messages[i].id!, format: "metadata",
-          metadataHeaders: ["From", "To", "Subject", "Date", "Authentication-Results"],
-        }));
-        results[i] = toSummary(parseMessage(full.data));
+        try {
+          const full = await this.withQuotaRetry<any>(() => this.gmail.users.messages.get({
+            userId: "me", id: messages[i].id!, format: "metadata",
+            metadataHeaders: ["From", "To", "Subject", "Date", "Authentication-Results"],
+          }));
+          results[i] = toSummary(parseMessage(full.data));
+        } catch (err) {
+          // Deleted between the list and the get.
+          const e = err as { code?: number | string; status?: number };
+          if (Number(e.status ?? e.code) !== 404) throw err;
+        }
       }
     }
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, messages.length) }, () => worker.call(this)));
-    return results;
+    return results.filter(Boolean);
   }
 
   private async withQuotaRetry<T = any>(call: () => Promise<T>): Promise<T> {
@@ -236,7 +252,7 @@ export class GmailProvider implements MailProvider {
   }
 
   async findMessageRefs(query: string, folder?: string, maxResults?: number): Promise<{ id: string; threadId?: string }[]> {
-    const q = folder ? `label:${folder} ${query}`.trim() : query;
+    const q = folder ? `${labelTerm(folder)} ${query}`.trim() : query;
     const refs: { id: string; threadId?: string }[] = [];
     let pageToken: string | undefined;
     do {
@@ -292,7 +308,7 @@ export class GmailProvider implements MailProvider {
     if (options?.from) await this.assertCanSendAs(options.from);
     const original = await this.gmail.users.messages.get({
       userId: "me", id: messageId, format: "metadata",
-      metadataHeaders: ["From", "To", "Cc", "Subject", "Message-ID", "Reply-To"],
+      metadataHeaders: ["From", "To", "Cc", "Subject", "Message-ID", "References", "Reply-To"],
     });
     const headers = original.data.payload?.headers ?? [];
     const from = getHeader(headers, "From");
@@ -303,11 +319,10 @@ export class GmailProvider implements MailProvider {
     const msgId = getHeader(headers, "Message-ID");
 
     const replyAddress = replyTo || from;
-    let recipients = [replyAddress];
+    let recipients = replyAddressList(replyAddress);
     let replyCc = options?.cc;
     if (options?.replyAll) {
-      const profile = await this.gmail.users.getProfile({ userId: "me" });
-      const self = [profile.data.emailAddress, options.from].filter((a): a is string => !!a);
+      const self = [...await this.ownAddresses(), options.from].filter((a): a is string => !!a);
       const all = replyAllRecipients(replyAddress, splitAddressList(to), splitAddressList(cc), self);
       recipients = all.to;
       replyCc = [...all.cc, ...(options.cc ?? [])];
@@ -320,7 +335,7 @@ export class GmailProvider implements MailProvider {
       cc: replyCc?.length ? replyCc : undefined,
       bcc: options?.bcc,
       inReplyTo: msgId,
-      references: msgId,
+      references: [getHeader(headers, "References"), msgId].filter(Boolean).join(" "),
       attachments: options?.attachments,
     };
     const rawBuffer = buildEmailBuffer(recipients, reSubject, body, encodeOpts);
@@ -342,11 +357,8 @@ export class GmailProvider implements MailProvider {
 
   async forwardMessage(messageId: string, to: string[], options?: ForwardOptions): Promise<string> {
     const original = await this.fetchMessage(messageId);
-    const fwdBody = options?.message
-      ? `${options.message}\n\n---------- Forwarded message ----------\n${original.body}`
-      : `---------- Forwarded message ----------\n${original.body}`;
-    const fwdSubject = ensureForwardPrefix(original.subject);
-    return this.sendMessage(to, fwdSubject, fwdBody, { from: options?.from, html: options?.html, attachments: options?.attachments });
+    const fwd = forwardBody(original, options?.message, options?.html);
+    return this.sendMessage(to, ensureForwardPrefix(original.subject), fwd.body, { from: options?.from, html: fwd.html, attachments: options?.attachments });
   }
 
   async createDraft(to: string[], subject: string, body: string, options?: DraftOptions): Promise<string> {
@@ -547,6 +559,8 @@ export class GmailProvider implements MailProvider {
       userId: "me", id, format: "metadata", metadataHeaders: ["From", "To", "Cc", "Bcc"],
     })));
     return found.some((m: any) => {
+      // An unsent draft is not correspondence, and creating one needs no confirmation.
+      if (m.data.labelIds?.includes("DRAFT")) return false;
       const headers = m.data.payload?.headers ?? [];
       return ["From", "To", "Cc", "Bcc"].flatMap((h) => splitAddressList(getHeader(headers, h))).map(extractAddress).includes(needle);
     });
@@ -614,7 +628,7 @@ export class GmailProvider implements MailProvider {
   async messagesSince(since: string, folder?: string, maxResults: number = 50): Promise<EmailSummary[]> {
     const epoch = Math.floor(new Date(since).getTime() / 1000);
     if (!Number.isFinite(epoch)) throw new Error(`Invalid since timestamp: ${since}`);
-    const labelPart = folder ? ` label:${folder}` : "";
+    const labelPart = folder ? ` ${labelTerm(folder)}` : "";
     return this.searchMessages(`after:${epoch}${labelPart}`, maxResults);
   }
 

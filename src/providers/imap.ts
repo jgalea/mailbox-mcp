@@ -4,24 +4,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { stripCRLF } from "../security/validation.js";
 import { buildRawMimeMessage } from "./mime.js";
 import { forwardBody } from "./forward.js";
-import { ensureReplyPrefix, ensureForwardPrefix, replyAllRecipients } from "./headers.js";
+import { ensureReplyPrefix, ensureForwardPrefix, formatAddress, replyAddressList, replyAllRecipients } from "./headers.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
   DraftOptions, AttachmentInfo, Attachment, DraftSummary, UnreadCount, ExportedMessage,
 } from "./interface.js";
 
-function formatAddress(addr: { address?: string; name?: string } | undefined): string {
-  if (!addr) return "";
-  const { name, address } = addr;
-  if (!name || name.toLowerCase() === address?.toLowerCase()) return address ?? "";
-  // imapflow strips the quotes, without which a comma or @ reads as a second address.
-  const phrase = /[()<>[\]:;@\\,."]/.test(name) ? `"${name.replace(/[\\"]/g, "\\$&")}"` : name;
-  return `${phrase} <${address}>`;
+function formatEnvelopeAddress(addr: { address?: string; name?: string } | undefined): string {
+  return addr?.address ? formatAddress(addr.name, addr.address) : "";
 }
 
 function formatAddresses(addrs: Array<{ address?: string; name?: string }> | undefined): string[] {
-  return (addrs ?? []).map(formatAddress).filter(Boolean);
+  return (addrs ?? []).map(formatEnvelopeAddress).filter(Boolean);
 }
 
 // imapflow passes an unparseable Date header through as the raw string.
@@ -310,7 +305,7 @@ export class ImapProvider implements MailProvider {
 
       return messages.map((msg: any) => ({
         id: `${folder}:${msg.uid}`,
-        from: formatAddress(msg.envelope?.from?.[0]),
+        from: formatEnvelopeAddress(msg.envelope?.from?.[0]),
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
@@ -432,11 +427,11 @@ export class ImapProvider implements MailProvider {
 
       return {
         id: `${folder}:${uid}`,
-        from: formatAddress(meta.envelope?.from?.[0]),
+        from: formatEnvelopeAddress(meta.envelope?.from?.[0]),
         to: formatAddresses(meta.envelope?.to),
         cc: formatAddresses(meta.envelope?.cc),
         bcc: [],
-        replyTo: formatAddress(meta.envelope?.replyTo?.[0]) || undefined,
+        replyTo: formatAddresses(meta.envelope?.replyTo).join(", ") || undefined,
         auth: { authenticationResults: parseAuthResults(meta.headers) },
         subject: meta.envelope?.subject ?? "",
         snippet: body.slice(0, 100),
@@ -491,7 +486,7 @@ export class ImapProvider implements MailProvider {
   async replyToMessage(messageId: string, body: string, options?: ReplyOptions): Promise<string> {
     const original = await this.fetchMessage(messageId);
     const replyAddress = original.replyTo || original.from;
-    let to = [replyAddress];
+    let to = replyAddressList(replyAddress);
     let cc = options?.cc;
     if (options?.replyAll) {
       const all = replyAllRecipients(replyAddress, original.to, original.cc, [this.email, ...(options.from ? [options.from] : [])]);
@@ -680,7 +675,7 @@ export class ImapProvider implements MailProvider {
       messages.sort((a, b) => b.uid - a.uid);
       const recent: EmailSummary[] = messages.map((msg: any) => ({
         id: `INBOX:${msg.uid}`,
-        from: formatAddress(msg.envelope?.from?.[0]),
+        from: formatEnvelopeAddress(msg.envelope?.from?.[0]),
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
@@ -774,7 +769,7 @@ export class ImapProvider implements MailProvider {
       const { to = [], cc = [], bcc = [] } = msg.envelope ?? {};
       // The send guard refuses <, > or @ in a display name, even quoted.
       return [...to, ...cc, ...bcc]
-        .map((a: any) => (a.address && /[<>@]/.test(a.name ?? "") ? a.address : formatAddress(a)))
+        .map((a: any) => (a.address && /[<>@]/.test(a.name ?? "") ? a.address : formatEnvelopeAddress(a)))
         .filter(Boolean);
     } finally {
       lock.release();
@@ -911,7 +906,7 @@ export class ImapProvider implements MailProvider {
       messages.sort((a, b) => b.uid - a.uid);
       return messages.map((msg: any) => ({
         id: `${folder}:${msg.uid}`,
-        from: formatAddress(msg.envelope?.from?.[0]),
+        from: formatEnvelopeAddress(msg.envelope?.from?.[0]),
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
