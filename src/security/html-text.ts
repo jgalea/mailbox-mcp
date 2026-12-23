@@ -895,7 +895,6 @@ ENTITIES.set("NewLine", "\n");
 const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 
 function fromCodePoint(code: number): string {
-  if (code >= 0x80 && code <= 0x9f) return WINDOWS_1252[code - 0x80];
   return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "\ufffd" : String.fromCodePoint(code);
 }
 
@@ -903,6 +902,7 @@ export function decodeEntities(text: string): string {
   return text.replace(/&(?:#x([0-9a-f]+);?|#(\d+);?|([a-z][a-z0-9]*);)/gi, (whole, hex?: string, dec?: string, name?: string) => {
     if (name) return ENTITIES.get(name) ?? whole;
     const code = hex ? parseInt(hex, 16) : parseInt(dec!, 10);
+    if (code >= 0x80 && code <= 0x9f) return WINDOWS_1252[code - 0x80];
     return code > 0x10ffff ? whole : fromCodePoint(code);
   });
 }

@@ -237,6 +237,7 @@ describe("hidden text that must be dropped and counted", () => {
     ["a numeric entity without a semicolon", '<div style="display&#58none">' + PAYLOAD + "</div>"],
     ["a named entity in the style", '<div style="display&colon;none">' + PAYLOAD + "</div>"],
     ["a comment in the style", '<div style="display:/**/none">' + PAYLOAD + "</div>"],
+    ["a CSS escape in the windows-1252 range", "<style>.\\80 x{display:none}</style><p class=" + String.fromCharCode(0x80) + "x>" + PAYLOAD + "</p>"],
     ["CSS escapes", '<div style="d\\69splay:n\\6f ne">' + PAYLOAD + "</div>"],
     ["!important in a class", '<style>.x{display:none!important}</style><div class="x" style="display:block">' + PAYLOAD + "</div>"],
     ["an invalid display after display:none", '<div style="display:none;display:bogus">' + PAYLOAD + "</div>"],
