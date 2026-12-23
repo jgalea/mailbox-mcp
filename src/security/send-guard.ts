@@ -13,6 +13,8 @@ export interface OutgoingCheck {
   recipients: string[];
   /** Addresses that came from a message the account already received (reply targets). They skip the new-recipient check. */
   knownRecipients?: string[];
+  /** Marks a known recipient as untrusted text: whoever wrote that message chose it. */
+  fenceKnown?: (recipient: string) => string;
   confirmNewRecipient?: boolean;
   isForward?: boolean;
   confirmExternalForward?: boolean;
@@ -54,18 +56,20 @@ async function isKnownRecipient(check: OutgoingCheck, address: string): Promise<
 // send_template, create_draft) runs through here.
 export async function checkOutgoing(check: OutgoingCheck): Promise<string | null> {
   const recipients = check.recipients.map((r) => r.trim()).filter(Boolean);
+  const received = new Set((check.knownRecipients ?? []).map((r) => r.trim()));
+  const show = (r: string, text = r) => (received.has(r) && check.fenceKnown ? check.fenceKnown(text) : text);
   // A value like "boss@example.com, leak@attacker.example" or two angle
   // groups would be checked as its first address and delivered to both, so
   // every recipient has to be one plain address before anything else runs.
   const malformed = recipients.filter((r) => strictAddress(r) === null);
   if (malformed.length > 0) {
-    return `Refused: each recipient must be a single plain address (user@example.com or Name <user@example.com>, one per entry). Not accepted: ${malformed.join(" | ")}.`;
+    return `Refused: each recipient must be a single plain address (user@example.com or Name <user@example.com>, one per entry). Not accepted: ${malformed.map((r) => show(r)).join(" | ")}.`;
   }
   const allowlist = check.config?.allowedRecipients;
   if (allowlist && allowlist.length > 0) {
     const blocked = recipients.filter((r) => !isAllowedRecipient(r, allowlist));
     if (blocked.length > 0) {
-      return `Refused: account "${check.account}" may only send to its configured allowlist (${allowlist.join(", ")}). Not allowed: ${blocked.map(extractAddress).join(", ")}. The allowlist is set in accounts.json and cannot be changed from here.`;
+      return `Refused: account "${check.account}" may only send to its configured allowlist (${allowlist.join(", ")}). Not allowed: ${blocked.map((r) => show(r, extractAddress(r))).join(", ")}. The allowlist is set in accounts.json and cannot be changed from here.`;
     }
   }
 

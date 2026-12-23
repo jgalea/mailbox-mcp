@@ -44,6 +44,8 @@ export interface OutgoingArgs {
   account: string;
   recipients: string[];
   knownRecipients?: string[];
+  /** The message the known recipients came from. */
+  original?: EmailMessage;
   isForward?: boolean;
   draftOnly?: boolean;
 }
@@ -71,6 +73,10 @@ export async function gateOutgoing(args: Record<string, unknown>, ctx: ToolConte
     provider,
     recipients: out.recipients,
     knownRecipients: out.knownRecipients,
+    fenceKnown: (recipient) => {
+      if (out.original) ctx.fence.evidence.push({ from: out.original.from, auth: out.original.auth });
+      return ctx.fence.header(recipient, "recipient");
+    },
     confirmNewRecipient: args.confirm_new_recipient === true,
     isForward: out.isForward,
     confirmExternalForward: args.confirm_external_forward === true,
@@ -272,7 +278,7 @@ registerTool(
     const derived = await replyRecipients(provider, lookupAccount(ctx, account), original, replyAll, from);
     const allCc = [...derived.cc, ...cc];
     const recipients = [...derived.to, ...allCc, ...bcc];
-    const gate = await gateOutgoing(args, ctx, { account, recipients, knownRecipients: [...derived.to, ...derived.cc] });
+    const gate = await gateOutgoing(args, ctx, { account, recipients, knownRecipients: [...derived.to, ...derived.cc], original });
     if (isRefusal(gate)) return gate;
     const attachmentPaths = strings(args.attachments);
     const attachments = loadAttachments(attachmentPaths);
