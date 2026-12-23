@@ -103,7 +103,8 @@ function hueColor(kind: string, parts: string[]): Paint | null | undefined {
     return Math.min(1, Math.max(0, i === 2 && !p.endsWith("%") ? n : n / 100));
   });
   if (rest.length < 2 || rest.length > 3 || [h, x, y, a].some(Number.isNaN)) return hue === "from" ? null : undefined;
-  if (!Number.isFinite(h)) return null;
+  // Clients disagree on angles this large.
+  if (Math.abs(h) > 1e5) return null;
   const [s, l] = kind === "hsl" ? [x, y] : [1, 0.5];
   const channel = (n: number) => {
     const k = (((n + h / 30) % 12) + 12) % 12;
@@ -259,7 +260,7 @@ interface Props extends Record<BoxProp, Length | null> {
   clipPath: boolean;
   scaledAway: boolean;
   color: Paint | null | "inherit";
-  textFill: Paint | null | "inherit";
+  textFill: Paint | null | "inherit" | "currentcolor";
   /** Set by rules that may not apply. */
   doubtfulColors: Paint[];
   doubtfulFills: Paint[];
@@ -408,6 +409,7 @@ function setProperty(name: string, v: string, set: Setter): void {
       return set("scaledAway", /\bscale(?:3d|[xy])?\( ?0(?:\.0*)? ?[,)]/.test(v));
     case "color":
     case "-webkit-text-fill-color": {
+      if (name !== "color" && (v === "initial" || v === "currentcolor")) return set("textFill", "currentcolor");
       const color = v === "initial" ? BLACK : defaulting || v === "currentcolor" ? "inherit" : parseColor(v);
       return set(name === "color" ? "color" : "textFill", color);
     }
@@ -574,8 +576,8 @@ function doubtfulCase(declared: Declared): Declared {
   const color = declared.color?.value;
   const fill = declared.textFill?.value;
   if (color && color !== "inherit") doubt.doubtfulColors = { value: [color], rank: 0 };
-  if (fill && fill !== "inherit") doubt.doubtfulFills = { value: [fill], rank: 0 };
-  if (color === null || fill === null || fill === "inherit" || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
+  if (fill && fill !== "inherit" && fill !== "currentcolor") doubt.doubtfulFills = { value: [fill], rank: 0 };
+  if (color === null || fill === null || fill === "inherit" || fill === "currentcolor" || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
   return doubt;
 }
 
@@ -743,8 +745,10 @@ interface Style {
   background?: Paint;
   /** An image, or a rule that may not apply, may cover the background. */
   covered: boolean;
-  /** The text colour is one we cannot work out. */
-  unresolved: boolean;
+  /** Set when a declared colour is one we cannot work out. */
+  unresolvedColor: boolean;
+  unresolvedFill: boolean;
+  zeroWidth: boolean;
   doubtful: boolean;
   doubtfulColors?: Paint[];
   doubtfulFills?: Paint[];
@@ -754,7 +758,7 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolved: false, doubtful: false, preserve: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
@@ -806,12 +810,16 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   else if (get("doubtfulColors")) style.doubtfulColors = distinctPaints(parent.doubtfulColors, get("doubtfulColors"));
   if (fill !== undefined && fill !== "inherit") style.doubtfulFills = get("doubtfulFills");
   else if (get("doubtfulFills")) style.doubtfulFills = distinctPaints(parent.doubtfulFills, get("doubtfulFills"));
-  if ((color !== undefined && color !== "inherit") || fill === null) style.unresolved = color === null || fill === null;
-  if (fill !== undefined && fill !== "inherit") style.textFill = fill;
+  if (color !== undefined && color !== "inherit") style.unresolvedColor = color === null;
+  if (fill !== undefined && fill !== "inherit") style.unresolvedFill = fill === null;
+  if (fill !== undefined && fill !== "inherit") style.textFill = fill === "currentcolor" ? undefined : fill;
   style.recolored ||= !!get("recolored");
+  const ownWidth = get("width") ?? get("maxWidth");
+  if (grows || outOfFlow) style.zeroWidth = false;
+  else if (ownWidth && ownWidth.unit !== "%") style.zeroWidth = width <= 0;
   const box = get("doubtfulBox");
   const sliver = (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n < 5);
-  style.doubtful ||= !!get("doubtful") || !!(clips && sliver) || (!!box && computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box }).gone);
+  style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || (!!box && computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box }).gone);
 
   const backgroundColor = get("backgroundColor");
   const image = get("backgroundImage");
@@ -851,7 +859,7 @@ function matchesBackground(style: Style, paint = textPaint(style), background = 
 
 /** For text that is not hidden for certain. */
 function mayBeHidden(style: Style): boolean {
-  if (style.doubtful || style.unresolved || !style.background || (style.covered && matchesBackground(style))) return true;
+  if (style.doubtful || (style.textFill === undefined ? style.unresolvedColor : style.unresolvedFill) || !style.background || (style.covered && matchesBackground(style))) return true;
   const { doubtfulColors = [], doubtfulFills = [], doubtfulBackgrounds = [] } = style;
   if (Math.max(doubtfulColors.length, doubtfulFills.length, doubtfulBackgrounds.length) > MAX_DOUBTFUL_PAINTS) return true;
   const paints = style.textFill === undefined ? [...doubtfulFills, ...doubtfulColors] : doubtfulFills;
