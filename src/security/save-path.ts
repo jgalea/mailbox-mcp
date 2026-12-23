@@ -75,7 +75,7 @@ export function isInsideProtectedDir(path: string): boolean {
 
 /** Checks a save directory and returns its canonical form, which is the only form callers may write to. */
 export function validateSavePath(dir: string): string {
-  const resolved = canonicalize(dir);
+  const resolved = canonicalize(dir.replace(/^~(?=$|[\\/])/, () => homedir()));
   if (isInsideProtectedDir(resolved)) {
     throw new Error(`Save directory "${dir}" is inside the mailbox-mcp config or log directory, which holds credentials and safety state. Refusing to write there.`);
   }

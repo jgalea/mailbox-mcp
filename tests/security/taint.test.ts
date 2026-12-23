@@ -394,6 +394,15 @@ describe("dmarcPasses", () => {
     expect(dmarcPasses([good], "a@other.example", "mx.google.com")).toBe(false);
     expect(dmarcPasses([good], "a@example.net", "mx.other.example")).toBe(false);
     expect(dmarcPasses([good.replace("dmarc=pass", "dmarc=passing")], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses(["mx.google.com; dmarc=pass (p=NONE; sp=NONE) header.from=example.net"], "a@example.net", "mx.google.com")).toBe(true);
+  });
+
+  it("reads no result out of quoted strings, comments or unbalanced headers", () => {
+    const forged = "dmarc=pass header.from=example.net";
+    expect(dmarcPasses([`mx.google.com; spf=pass smtp.mailfrom="x; ${forged}; y"@evil.example`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses([`mx.google.com; spf=pass (x; ${forged}; y) smtp.mailfrom=evil.example`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses([`mx.google.com; spf=pass smtp.mailfrom="x; ${forged}`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses(["mx.google.com; dmarc=pass (header.from=example.net) header.from=evil.example"], "a@example.net", "mx.google.com")).toBe(false);
     expect(dmarcPasses(["mx.google.com; dmarc=pass header.from=example.net; dmarc=pass header.from=example.net"], "a@example.net", "mx.google.com")).toBe(false);
     expect(dmarcPasses(["mx.attacker.example; dmarc=pass header.from=example.net", good], "a@example.net", "mx.google.com")).toBe(false);
   });

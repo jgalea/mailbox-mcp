@@ -1,18 +1,18 @@
 import { URL } from "node:url";
+import { BlockList, isIP } from "node:net";
 
-const PRIVATE_RANGES = [
-  /^127\./,
-  /^10\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^192\.168\./,
-  /^169\.254\./,
-  /^0\.0\.0\.0$/,
-  /^::1$/,
-  /^0:0:0:0:0:0:0:1$/,
-  /^fc00:/i,
-  /^fd00:/i,
-  /^fe80:/i,
-];
+// IPv4 rules also match IPv4-mapped IPv6 addresses such as ::ffff:7f00:1.
+const PRIVATE_RANGES = new BlockList();
+PRIVATE_RANGES.addSubnet("127.0.0.0", 8);
+PRIVATE_RANGES.addSubnet("10.0.0.0", 8);
+PRIVATE_RANGES.addSubnet("172.16.0.0", 12);
+PRIVATE_RANGES.addSubnet("192.168.0.0", 16);
+PRIVATE_RANGES.addSubnet("169.254.0.0", 16);
+PRIVATE_RANGES.addAddress("0.0.0.0");
+PRIVATE_RANGES.addAddress("::", "ipv6");
+PRIVATE_RANGES.addAddress("::1", "ipv6");
+PRIVATE_RANGES.addSubnet("fc00::", 7, "ipv6");
+PRIVATE_RANGES.addSubnet("fe80::", 10, "ipv6");
 
 /** Blocked hostnames that resolve to localhost or cloud metadata endpoints. */
 const BLOCKED_HOSTNAMES = [
@@ -22,22 +22,15 @@ const BLOCKED_HOSTNAMES = [
 ];
 
 export function isPrivateIP(ip: string): boolean {
-  return PRIVATE_RANGES.some((r) => r.test(ip));
+  const version = isIP(ip);
+  return version !== 0 && PRIVATE_RANGES.check(ip, version === 6 ? "ipv6" : "ipv4");
 }
 
 /**
  * Normalise an IP string to catch common SSRF evasion techniques:
- * hex (0x7f000001), octal (0177.0.0.1), decimal (2130706433),
- * IPv4-mapped IPv6 (::ffff:127.0.0.1), and bracket notation.
+ * hex (0x7f000001), octal (0177.0.0.1) and decimal (2130706433).
  */
-function normalizeIP(hostname: string): string | null {
-  // Strip IPv6 brackets
-  let h = hostname.replace(/^\[|\]$/g, "");
-
-  // IPv4-mapped IPv6: ::ffff:127.0.0.1
-  const v4mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
-  if (v4mapped) return v4mapped[1];
-
+function normalizeIP(h: string): string | null {
   // Decimal integer form: e.g. 2130706433 = 127.0.0.1
   if (/^\d{1,10}$/.test(h)) {
     const num = parseInt(h, 10);
@@ -71,7 +64,8 @@ export function validateNoSSRF(urlString: string): void {
     throw new Error(`Invalid URL: blocked`);
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  // URL keeps the brackets around an IPv6 host and the trailing root dot.
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 
   // Block known dangerous hostnames
   if (BLOCKED_HOSTNAMES.includes(hostname)) {
@@ -83,7 +77,7 @@ export function validateNoSSRF(urlString: string): void {
     throw new Error(`URL targets a private/reserved address: blocked`);
   }
 
-  // Check normalised form to catch hex/octal/decimal/IPv4-mapped evasion
+  // Check normalised form to catch hex/octal/decimal evasion
   const normalized = normalizeIP(hostname);
   if (normalized && isPrivateIP(normalized)) {
     throw new Error(`URL targets a private/reserved address: blocked`);
@@ -95,7 +89,7 @@ export function stripCRLF(value: string): string {
 }
 
 export function validateAttachmentPath(filename: string): void {
-  if (filename.includes("..") || filename.startsWith("/") || filename.startsWith("\\")) {
+  if (filename.split(/[\\/]/).includes("..") || filename.startsWith("/") || filename.startsWith("\\")) {
     throw new Error(`Invalid attachment filename: path traversal blocked`);
   }
 }

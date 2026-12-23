@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isInsideProtectedDir, pathIsInside, protectedDirs, saveFile, validateSavePath } from "../../src/security/save-path.js";
+import { canonicalize, DEFAULT_DOWNLOAD_DIR, isInsideProtectedDir, pathIsInside, protectedDirs, saveFile, validateSavePath } from "../../src/security/save-path.js";
 import { loadAttachmentFromPath } from "../../src/security/attachment-loader.js";
 import { handleToolCall, type ToolContextInput } from "../../src/tools/registry.js";
 import type { MailProvider } from "../../src/providers/interface.js";
@@ -98,6 +98,14 @@ describe("nothing the model calls may write into the config or log directory", (
       expect(() => loadAttachmentFromPath(swapCase(secret))).toThrow(/inside the mailbox-mcp config or log directory/);
     }
     expect(loadAttachmentFromPath(ok).filename).toBe("report.pdf");
+  });
+});
+
+describe("validateSavePath", () => {
+  it("expands the ~ the tool descriptions use, and still refuses the rest of the home directory", () => {
+    expect(validateSavePath("~/Downloads/mailbox-mcp")).toBe(canonicalize(DEFAULT_DOWNLOAD_DIR));
+    expect(() => validateSavePath("~/Documents")).toThrow("not allowed");
+    expect(() => validateSavePath("~")).toThrow("not allowed");
   });
 });
 
