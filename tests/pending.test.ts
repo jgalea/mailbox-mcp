@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { isExpired, listPending, pendingDir, PENDING_TTL_MS, queueSend, readPending, readPendingWithDigest, removePending, type PendingSend } from "../src/pending.js";
+import { claimPending, isExpired, listInterrupted, listPending, pendingDir, PENDING_TTL_MS, queueSend, readPending, readPendingWithDigest, removeInterrupted, removePending, restorePending, type PendingSend } from "../src/pending.js";
 
 let configDir: string;
 
@@ -81,6 +81,25 @@ describe("pending queue", () => {
     expect(removePending(spec.id)).toBe(true);
     expect(readPending(spec.id)).toBeUndefined();
     expect(removePending(spec.id)).toBe(false);
+  });
+
+  it("lets one caller claim an entry, and restore puts it back", () => {
+    const spec = queueSend(base);
+    const { digest } = readPendingWithDigest(spec.id)!;
+    expect(claimPending(spec.id, digest)).toBe(true);
+    expect(claimPending(spec.id, digest)).toBe(false);
+    expect(listPending()).toEqual([]);
+    expect(listInterrupted()).toEqual([spec]);
+    restorePending(spec.id);
+    expect(listPending()).toEqual([spec]);
+    expect(removeInterrupted(spec.id)).toBe(false);
+  });
+
+  it("does not claim an entry whose content changed, and leaves it queued", () => {
+    const spec = queueSend(base);
+    expect(claimPending(spec.id, "0".repeat(64))).toBe(false);
+    expect(readPending(spec.id)).toEqual(spec);
+    expect(listInterrupted()).toEqual([]);
   });
 
   it("never overwrites an existing entry on an id collision", () => {

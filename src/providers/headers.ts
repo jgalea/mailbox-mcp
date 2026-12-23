@@ -49,7 +49,7 @@ export function strictAddress(raw: string): string | null {
     const display = part.slice(0, match.index) + part.slice(match.index! + match[0].length);
     if (/[<>]/.test(display)) return null;
     // Some clients name a contact after its own address, which reads one way only.
-    const name = display.trim().replace(/^"(.*)"$/, "$1");
+    const name = display.trim().replace(/^(["'])(.*)\1$/, "$2");
     if (name.includes("@") && name.toLowerCase() !== address.toLowerCase()) return null;
   }
   if (!ADDR_SPEC.test(address)) return null;

@@ -1,8 +1,7 @@
 import { Readable } from "node:stream";
-import { registerTool } from "./registry.js";
-import { stripFencing } from "../security/sanitize.js";
-import { gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
-import { recordSend } from "../sendlog.js";
+import { registerTool, sanitizeErrorMessage } from "./registry.js";
+import { redactTokens, stripFencing } from "../security/sanitize.js";
+import { deliver, gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
 import { buildEmailBuffer, shouldUseMediaUpload, type GmailEncodeOptions, type GmailProvider } from "../providers/gmail.js";
 import { loadAttachments } from "../security/attachment-loader.js";
 import type { SenderAuth } from "../providers/interface.js";
@@ -120,8 +119,10 @@ registerTool(
     }, required: ["account", "name", "subject", "body"] } },
   async (args, ctx) => {
     const provider = await ctx.getProvider(args.account as string);
-    const id = await provider.createDraft([], `[TEMPLATE:${args.name}] ${args.subject}`, args.body as string);
-    return { content: [{ type: "text", text: `Template "${args.name}" saved as draft ${id}.` }] };
+    // send_template cuts the prefix at the first closing bracket.
+    const name = (args.name as string).replace(/\[/g, "(").replace(/\]/g, ")");
+    const id = await provider.createDraft([], `[TEMPLATE:${name}] ${args.subject}`, args.body as string);
+    return { content: [{ type: "text", text: `Template "${name}" saved as draft ${id}.` }] };
   }, "templates"
 );
 
@@ -169,9 +170,7 @@ registerTool(
     if (gate.queueReason) {
       return queueOutgoing(gate, { account, tool: "send_template", action: { kind: "send" }, to, cc: [], bcc: [], subject, body, attachments: [] });
     }
-    const id = await gate.provider.sendMessage(to, subject, body);
-    recordSend(account, "send_template", to);
-    return { content: [{ type: "text", text: `Sent from template. Message ID: ${id}` }] };
+    return deliver(ctx, { account, tool: "send_template", recipients: to, done: "Sent from template" }, () => gate.provider.sendMessage(to, subject, body));
   }, "templates"
 );
 
@@ -195,7 +194,7 @@ registerTool(
     const res = await gmail.users.settings.sendAs.list({ userId: "me" });
     const primary = res.data.sendAs?.find((s: any) => s.isPrimary);
     if (!primary) throw new Error("No primary send-as address found");
-    await (gmail.users.settings.sendAs as any).update({ userId: "me", sendAsEmail: primary.sendAsEmail, requestBody: { signature: args.signature as string } });
+    await (gmail.users.settings.sendAs as any).patch({ userId: "me", sendAsEmail: primary.sendAsEmail, requestBody: { signature: args.signature as string } });
     return { content: [{ type: "text", text: "Signature updated." }] };
   }, "signatures"
 );
@@ -214,13 +213,23 @@ registerTool(
   }, "vacation"
 );
 
+// A date on its own is a whole local day, so as an end it runs to the next midnight.
+function vacationTime(value: string, end: boolean): number | null {
+  const date = /^(\d{4})-(\d{2})-(\d{2})(?=$|[T ])/.exec(value);
+  if (!date) return null;
+  const [year, month, day] = date.slice(1).map(Number);
+  if (new Date(year, month - 1, day).getMonth() !== month - 1 || day < 1) return null;
+  const time = value.length > 10 ? Date.parse(value) : new Date(year, month - 1, end ? day + 1 : day).getTime();
+  return Number.isNaN(time) ? null : time;
+}
+
 registerTool(
   { name: "set_vacation", description: "Configure vacation auto-reply",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Account alias" }, enabled: { type: "boolean", description: "Enable or disable auto-reply" },
       subject: { type: "string", description: "Auto-reply subject" }, body: { type: "string", description: "Auto-reply body (HTML)" },
-      start_time: { type: "string", description: "Start date (ISO format, e.g. '2026-03-10')" },
-      end_time: { type: "string", description: "End date (ISO format, e.g. '2026-03-20')" },
+      start_time: { type: "string", description: "Start, as an ISO date or timestamp, e.g. '2026-03-10'" },
+      end_time: { type: "string", description: "End, as an ISO date or timestamp, e.g. '2026-03-20'. A date on its own includes that whole day" },
       contacts_only: { type: "boolean", description: "Only reply to contacts" },
       domain_only: { type: "boolean", description: "Only reply to same domain" },
     }, required: ["account", "enabled"] } },
@@ -229,8 +238,14 @@ registerTool(
     const settings: Record<string, any> = { enableAutoReply: args.enabled as boolean };
     if (args.subject) settings.responseSubject = args.subject as string;
     if (args.body) settings.responseBodyHtml = args.body as string;
-    if (args.start_time) settings.startTime = new Date(args.start_time as string).getTime();
-    if (args.end_time) settings.endTime = new Date(args.end_time as string).getTime();
+    for (const [arg, key] of [["start_time", "startTime"], ["end_time", "endTime"]]) {
+      if (!args[arg]) continue;
+      const time = vacationTime(args[arg] as string, arg === "end_time");
+      if (time === null) {
+        return { content: [{ type: "text", text: `Refused: ${arg} "${args[arg]}" is not a valid date. Use ISO format, e.g. '2026-03-20'. Nothing was changed.` }], isError: true };
+      }
+      settings[key] = time;
+    }
     if (args.contacts_only !== undefined) settings.restrictToContacts = args.contacts_only as boolean;
     if (args.domain_only !== undefined) settings.restrictToDomain = args.domain_only as boolean;
     await gmail.users.settings.updateVacation({ userId: "me", requestBody: settings });
@@ -258,13 +273,22 @@ registerTool(
   async (args, ctx) => {
     const gmail = getGmailApi(await ctx.getProvider(args.account as string));
     const results: string[] = [];
+    const errors: unknown[] = [];
     for (const msgId of args.message_ids as string[]) {
-      const res = await gmail.users.messages.get({ userId: "me", id: msgId, format: "metadata", metadataHeaders: ["List-Unsubscribe", "From", "Authentication-Results"] });
+      let res: any;
+      try {
+        res = await gmail.users.messages.get({ userId: "me", id: msgId, format: "metadata", metadataHeaders: ["List-Unsubscribe", "From", "Authentication-Results"] });
+      } catch (err) {
+        errors.push(err);
+        results.push(`- ${msgId}: could not be read (${sanitizeErrorMessage(err instanceof Error ? err.message : String(err), redactTokens)})`);
+        continue;
+      }
       const headers = res.data.payload?.headers ?? [];
       const unsub = headers.find((h: any) => h.name?.toLowerCase() === "list-unsubscribe")?.value;
       const sender = ctx.fence.sender(senderFromMetadata(res.data));
       results.push(unsub ? `- ${sender}: ${ctx.fence.content(unsub)}` : `- ${sender}: no unsubscribe link`);
     }
+    if (errors.length > 0 && errors.length === results.length) throw errors[0];
     return { content: [{ type: "text", text: results.join("\n") }] };
   }, "unsubscribe"
 );
@@ -273,7 +297,7 @@ registerTool(
 registerTool(
   {
     name: "update_draft",
-    description: "Replace the contents of an existing Gmail draft. The draft's thread association is preserved automatically.",
+    description: "Replace the contents of an existing Gmail draft. The draft's thread association and reply headers are preserved automatically.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -298,20 +322,29 @@ registerTool(
     },
   },
   async (args, ctx) => {
-    const provider = await ctx.getProvider(args.account as string);
+    const to = args.to as string[];
+    const cc = args.cc as string[] | undefined;
+    const bcc = args.bcc as string[] | undefined;
+    const gate = await gateOutgoing(args, ctx, { account: args.account as string, recipients: [...to, ...(cc ?? []), ...(bcc ?? [])], draftOnly: true });
+    if (isRefusal(gate)) return gate;
+    const provider = gate.provider;
     const gmail = getGmailApi(provider);
     if (args.from) await (provider as GmailProvider).assertCanSendAs(args.from as string);
     const existing = await gmail.users.drafts.get({ userId: "me", id: args.draft_id as string, format: "metadata" });
     const threadId = existing.data.message?.threadId ?? undefined;
+    const existingHeader = (name: string): string | undefined =>
+      existing.data.message?.payload?.headers?.find((h: any) => h.name?.toLowerCase() === name)?.value ?? undefined;
     const attachments = loadAttachments(args.attachments as string[] | undefined);
     const encodeOpts: GmailEncodeOptions = {
       from: args.from as string | undefined,
-      cc: args.cc as string[] | undefined,
-      bcc: args.bcc as string[] | undefined,
+      cc,
+      bcc,
       html: args.html as boolean | undefined,
+      inReplyTo: existingHeader("in-reply-to"),
+      references: existingHeader("references"),
       attachments,
     };
-    const rawBuffer = buildEmailBuffer(args.to as string[], stripFencing(args.subject as string), stripFencing(args.body as string), encodeOpts);
+    const rawBuffer = buildEmailBuffer(to, stripFencing(args.subject as string), stripFencing(args.body as string), encodeOpts);
     if (shouldUseMediaUpload(rawBuffer, encodeOpts)) {
       await gmail.users.drafts.update({
         userId: "me",

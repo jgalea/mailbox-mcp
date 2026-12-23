@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { checkOutgoing, isAllowedRecipient, DEFAULT_DAILY_SEND_LIMIT } from "../../src/security/send-guard.js";
+import { checkOutgoing, isAllowedRecipient, reserveDailySlot, DEFAULT_DAILY_SEND_LIMIT } from "../../src/security/send-guard.js";
 import { recordSend, sendsInLastDay, hasSentTo } from "../../src/sendlog.js";
 import type { MailProvider } from "../../src/providers/interface.js";
 import type { AccountConfig } from "../../src/accounts.js";
@@ -198,6 +198,25 @@ describe("daily send cap", () => {
     const err = await checkOutgoing({ account, config, provider: provider(true), recipients: ["x@example.net"] });
     expect(err).toMatch(/limit 100/);
     expect(DEFAULT_DAILY_SEND_LIMIT).toBe(100);
+  });
+
+  it("holds a slot from reservation until release", () => {
+    const limited = { ...config, dailySendLimit: 1 };
+    const release = reserveDailySlot(account, limited) as () => void;
+    expect(release).toBeTypeOf("function");
+    expect(reserveDailySlot(account, limited)).toMatch(/Daily send limit reached: 1 messages/);
+    expect(reserveDailySlot("other", limited)).toBeTypeOf("function");
+    release();
+    expect(reserveDailySlot(account, limited)).toBeTypeOf("function");
+  });
+
+  it("counts and remembers a send whose log line could not be written", () => {
+    const file = join(logDir, "file");
+    writeFileSync(file, "");
+    process.env.MAILBOX_MCP_LOG_DIR = join(file, "sub");
+    expect(recordSend("unlogged", "send_email", ["X <x@example.net>"])).toBe(false);
+    expect(sendsInLastDay("unlogged")).toBe(1);
+    expect(hasSentTo("unlogged", "x@example.net")).toBe(true);
   });
 
   it("survives a restart because the count lives on disk", () => {

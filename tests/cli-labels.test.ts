@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCli } from "../src/cli.js";
+import { UNLOGGED } from "../src/label-ops.js";
 import type { AccountConfig } from "../src/accounts.js";
 import { GmailProvider } from "../src/providers/gmail.js";
+import { ImapProvider } from "../src/providers/imap.js";
 import type { MailProvider } from "../src/providers/interface.js";
 
 let dir: string;
@@ -82,6 +84,16 @@ describe("mailbox-mcp modify", () => {
     expect(out.count).toBe(2);
   });
 
+  it("exits 0 and says undo is unavailable when the change cannot be logged", async () => {
+    const file = join(dir, "file");
+    writeFileSync(file, "");
+    process.env.MAILBOX_MCP_LOG_DIR = join(file, "sub");
+    expect(await run(["modify", "a", "--add", "Promos"], "m1\n")).toBe(0);
+    expect(provider.batchModifyLabels).toHaveBeenCalledTimes(1);
+    expect(output.map((l) => JSON.parse(l))).toEqual([{ count: 1 }]);
+    expect(errors).toEqual([UNLOGGED]);
+  });
+
   it("creates a missing add label before modifying", async () => {
     const order: string[] = [];
     vi.mocked(provider.createLabel).mockImplementation(async () => { order.push("create"); return { id: "L2", name: "New", type: "user" }; });
@@ -91,6 +103,18 @@ describe("mailbox-mcp modify", () => {
     expect(provider.createLabel).toHaveBeenCalledTimes(1);
     expect(provider.createLabel).toHaveBeenCalledWith("New");
     expect(order).toEqual(["create", "modify"]);
+  });
+
+  it.each([["STARRED"], ["UNREAD"], ["\\Seen"]])("sets %s as a flag on IMAP without creating a folder", async (label) => {
+    const imap = {
+      list: vi.fn().mockResolvedValue([{ path: "INBOX" }]), mailboxCreate: vi.fn(),
+      getMailboxLock: vi.fn().mockResolvedValue({ release: () => {} }),
+      messageFlagsAdd: vi.fn().mockResolvedValue(true), messageFlagsRemove: vi.fn().mockResolvedValue(true),
+    };
+    provider = new ImapProvider(imap as never, {} as never, "me@example.com");
+    expect(await run(["modify", "a", "--add", label], "INBOX:1\n")).toBe(0);
+    expect(imap.messageFlagsAdd.mock.calls.length + imap.messageFlagsRemove.mock.calls.length).toBe(1);
+    expect(imap.mailboxCreate).not.toHaveBeenCalled();
   });
 
   it.each([

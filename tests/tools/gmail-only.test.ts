@@ -130,6 +130,81 @@ describe("gmail-only tools", () => {
     expect(typeof updateCall.requestBody.message.raw).toBe("string");
   });
 
+  it("update_draft refuses recipients off the allowlist, like create_draft", async () => {
+    ctx.accountManager.getAccount = vi.fn().mockReturnValue({ provider: "gmail", email: "me@example.com", allowedRecipients: ["ok@example.com"] });
+    for (const extra of [{ to: ["leak@attacker.example"] }, { to: ["ok@example.com"], bcc: ["leak@attacker.example"] }]) {
+      const result = await handleToolCall("update_draft", { account: "personal", draft_id: "draft-1", subject: "s", body: "b", ...extra }, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/allowlist/);
+    }
+    expect(mockProvider.gmailApi.users.drafts.update).not.toHaveBeenCalled();
+  });
+
+  it("update_draft keeps the threading headers of a reply draft", async () => {
+    mockProvider.gmailApi.users.drafts.get.mockResolvedValue({ data: { message: { threadId: "t1", payload: { headers: [
+      { name: "In-Reply-To", value: "<2@example.net>" }, { name: "References", value: "<1@example.net> <2@example.net>" },
+    ] } } } });
+    await handleToolCall("update_draft", { account: "personal", draft_id: "draft-1", to: ["a@example.net"], subject: "Re: Hi", body: "b" }, ctx);
+    const raw = Buffer.from(mockProvider.gmailApi.users.drafts.update.mock.calls[0][0].requestBody.message.raw, "base64url").toString().split("\r\n");
+    expect(raw).toContain("In-Reply-To: <2@example.net>");
+    expect(raw).toContain("References: <1@example.net> <2@example.net>");
+  });
+
+  it("a template name with brackets does not leak into the subject that is sent", async () => {
+    const sendMessage = vi.fn().mockResolvedValue("sent-1");
+    Object.assign(mockProvider, { sendMessage, hasCorrespondedWith: vi.fn().mockResolvedValue(true) });
+    await handleToolCall("save_template", { account: "personal", name: "Follow up [EN]", subject: "Hello", body: "b" }, ctx);
+    (mockProvider.readMessage as any).mockResolvedValue({ subject: (mockProvider.createDraft as any).mock.calls[0][1], body: "b" });
+    const result = await handleToolCall("send_template", { account: "personal", message_id: "t1", to: ["a@example.net"] }, ctx);
+    expect(result.content[0].text).toContain("Sent from template. Message ID: sent-1");
+    expect(sendMessage.mock.calls[0][1]).toBe("Hello");
+  });
+
+  it("set_signature patches only the signature", async () => {
+    const patch = vi.fn().mockResolvedValue({});
+    (mockProvider.gmailApi.users.settings.sendAs as any).patch = patch;
+    const result = await handleToolCall("set_signature", { account: "personal", signature: "<b>x</b>" }, ctx);
+    expect(result.isError).toBeUndefined();
+    expect(patch).toHaveBeenCalledWith({ userId: "me", sendAsEmail: "user@example.com", requestBody: { signature: "<b>x</b>" } });
+  });
+
+  describe("set_vacation dates", () => {
+    const set = (args: Record<string, unknown>) => handleToolCall("set_vacation", { account: "personal", enabled: true, body: "Away", ...args }, ctx);
+
+    it.each(["20/03/2026", "2026-02-31", "2026-13-01", "2026-00-10", "2026-03-20Tnoon", "next friday"])("refuses %s before calling the API", async (end_time) => {
+      const result = await set({ end_time });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain(end_time);
+      expect(mockProvider.gmailApi.users.settings.updateVacation).not.toHaveBeenCalled();
+    });
+
+    it("runs from the start of the first day to the end of the last, local time", async () => {
+      await set({ start_time: "2026-03-10", end_time: "2026-03-31" });
+      expect(mockProvider.gmailApi.users.settings.updateVacation.mock.calls[0][0].requestBody).toMatchObject({
+        startTime: new Date(2026, 2, 10).getTime(), endTime: new Date(2026, 3, 1).getTime(),
+      });
+    });
+
+    it("takes a timestamp as given", async () => {
+      await set({ end_time: "2026-03-20T12:00:00Z" });
+      expect(mockProvider.gmailApi.users.settings.updateVacation.mock.calls[0][0].requestBody.endTime).toBe(Date.UTC(2026, 2, 20, 12));
+    });
+  });
+
+  it("bulk_unsubscribe keeps the links it found when one message is gone, and fails when all are", async () => {
+    mockProvider.gmailApi.users.messages.get.mockImplementation(async ({ id }: any) => {
+      if (id.startsWith("gone")) throw new Error("Requested entity was not found.");
+      return { data: { payload: { headers: [{ name: "From", value: "news@example.net" }, { name: "List-Unsubscribe", value: `<https://news.example/${id}>` }] } } };
+    });
+    const some = await handleToolCall("bulk_unsubscribe", { account: "personal", message_ids: ["one", "gone", "three"] }, ctx);
+    expect(some.isError).toBeUndefined();
+    expect(some.content[0].text).toContain("https://news.example/one");
+    expect(some.content[0].text).toContain("https://news.example/three");
+    expect(some.content[0].text).toMatch(/gone: could not be read \(Requested entity was not found/);
+    const none = await handleToolCall("bulk_unsubscribe", { account: "personal", message_ids: ["gone1", "gone2"] }, ctx);
+    expect(none.isError).toBe(true);
+  });
+
   it("update_draft with attachments uploads a stream, not a raw Buffer", async () => {
     const { writeFileSync, mkdtempSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");

@@ -1,8 +1,7 @@
 import { registerTool, lookupAccount, sanitizeErrorMessage } from "./registry.js";
 import { redactTokens } from "../security/sanitize.js";
 import { noteSenders } from "../security/taint.js";
-import { gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
-import { recordSend } from "../sendlog.js";
+import { deliver, gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
 
 registerTool(
   {
@@ -86,7 +85,7 @@ registerTool(
     const drafts = await provider.listDrafts((args.max_results as number) ?? 20);
     if (drafts.length === 0) return { content: [{ type: "text", text: "No drafts." }] };
     const lines = drafts.map((d) =>
-      `- **${d.id}** | ${ctx.fence.header(d.to.join(", "), "to")} | ${ctx.fence.content(d.subject, "subject")} (${d.updatedAt})`
+      `- **${d.id}** | ${ctx.fence.header(d.to.join(", "), "to")} | ${ctx.fence.content(d.subject, "subject")} (${ctx.fence.header(d.updatedAt, "date")})`
     );
     return { content: [{ type: "text", text: lines.join("\n") }] };
   }
@@ -129,9 +128,7 @@ registerTool(
         to: recipients, cc: [], bcc: [], subject: "", body: "", attachments: [],
       });
     }
-    const id = await provider.sendDraft(draftId);
-    recordSend(account, "send_draft", recipients);
-    return { content: [{ type: "text", text: `Draft sent. Message ID: ${id}` }] };
+    return deliver(ctx, { account, tool: "send_draft", recipients, done: "Draft sent" }, () => provider.sendDraft(draftId));
   }
 );
 
@@ -178,7 +175,7 @@ registerTool(
     );
     if (results.length === 0) return { content: [{ type: "text", text: "No messages since that timestamp." }] };
     const lines = results.map((m) =>
-      `- **${m.id}** | ${ctx.fence.sender(m)} | ${ctx.fence.content(m.subject, "subject")} (${m.date})`
+      `- **${m.id}** | ${ctx.fence.sender(m)} | ${ctx.fence.content(m.subject, "subject")} (${ctx.fence.header(m.date, "date")})`
     );
     return { content: [{ type: "text", text: lines.join("\n") }] };
   }
@@ -225,7 +222,7 @@ registerTool(
       }
       noteSenders(alias, lookupAccount(ctx, alias), "multi_account_search", results.map((m) => ({ from: m.from, auth: m.auth })));
       const lines = results.map((m) =>
-        `- **${m.id}** | ${ctx.fence.sender(m)} | ${ctx.fence.content(m.subject, "subject")} (${m.date})`
+        `- **${m.id}** | ${ctx.fence.sender(m)} | ${ctx.fence.content(m.subject, "subject")} (${ctx.fence.header(m.date, "date")})`
       );
       sections.push(`## ${alias}\n\n${lines.join("\n")}`);
     }

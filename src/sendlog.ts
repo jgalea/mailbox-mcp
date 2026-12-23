@@ -25,7 +25,7 @@ interface SendRecord {
 }
 
 function readRecords(): SendRecord[] {
-  const out: SendRecord[] = [];
+  const out: SendRecord[] = [...unlogged];
   for (const path of [logPath() + ".old", logPath()]) {
     if (!existsSync(path)) continue;
     for (const line of readFileSync(path, "utf-8").split("\n")) {
@@ -40,20 +40,33 @@ function readRecords(): SendRecord[] {
   return out;
 }
 
-export function recordSend(account: string, tool: string, recipients: string[]): void {
-  mkdirSync(logDir(), { recursive: true, mode: 0o700 });
-  try {
-    if (statSync(logPath()).size > LOG_MAX_BYTES) renameSync(logPath(), logPath() + ".old");
-  } catch {
-    // Nothing to rotate yet.
-  }
+// Sends whose log line could not be written. They count towards the cap for as
+// long as this process lives.
+const unlogged: SendRecord[] = [];
+
+// Runs after the message has gone out, so it must not throw: an error here
+// would read as a failed send and be retried. Returns false when the send is
+// only remembered in memory.
+export function recordSend(account: string, tool: string, recipients: string[]): boolean {
   const rec: SendRecord = {
     ts: new Date().toISOString(),
     account,
     tool,
     to: recipients.map(extractAddress).filter(Boolean),
   };
-  appendFileSync(logPath(), (endsWithNewline(logPath()) ? "" : "\n") + JSON.stringify(rec) + "\n", { mode: 0o600 });
+  try {
+    mkdirSync(logDir(), { recursive: true, mode: 0o700 });
+    try {
+      if (statSync(logPath()).size > LOG_MAX_BYTES) renameSync(logPath(), logPath() + ".old");
+    } catch {
+      // Nothing to rotate yet.
+    }
+    appendFileSync(logPath(), (endsWithNewline(logPath()) ? "" : "\n") + JSON.stringify(rec) + "\n", { mode: 0o600 });
+    return true;
+  } catch {
+    unlogged.push(rec);
+    return false;
+  }
 }
 
 // A torn previous write (no trailing newline) would otherwise swallow the next

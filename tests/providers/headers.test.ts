@@ -104,12 +104,13 @@ describe("replyAllRecipients with awkward headers", () => {
 });
 
 describe("strictAddress display names containing @", () => {
-  it.each(['"a@example.com" <a@example.com>', "A@Example.com <a@example.com>"])("accepts %s", (raw) => {
+  it.each(['"a@example.com" <a@example.com>', "'a@example.com' <a@example.com>", "A@Example.com <a@example.com>"])("accepts %s", (raw) => {
     expect(strictAddress(raw)).toBe("a@example.com");
   });
 
   it.each([
     '"a@example.net" <b@example.org>',
+    "'a@example.net' <b@example.org>",
     '"a@example.com via list" <a@example.com>',
     '"a@example.com" <a@example.com> x@example.net',
     '"<a@example.com>" <a@example.com>',

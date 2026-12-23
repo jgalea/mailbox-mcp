@@ -27,6 +27,6 @@ registerTool(
     validateAttachmentPath(result.filename);
     const filePath = saveFile((args.save_to as string) ?? DEFAULT_DOWNLOAD_DIR, result.filename, result.data);
 
-    return { content: [{ type: "text", text: `Downloaded "${result.filename}" (${result.mimeType}, ${result.data.length} bytes) to ${filePath}` }] };
+    return { content: [{ type: "text", text: `Downloaded ${ctx.fence.header(result.filename, "filename")} (${ctx.fence.header(result.mimeType, "mime_type")}, ${result.data.length} bytes) to ${ctx.fence.header(filePath, "path")}` }] };
   }
 );
