@@ -891,10 +891,11 @@ for (const name of words("nbsp ensp emsp thinsp Tab")) ENTITIES.set(name, " ");
 for (const name of words("zwnj zwj shy lrm rlm")) ENTITIES.set(name, "");
 ENTITIES.set("NewLine", "\n");
 
-const WINDOWS_1252 = new TextDecoder("windows-1252");
+// Codes 0x80 to 0x9f in windows-1252. Node 20's own decoder reads them as control characters.
+const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 
 function fromCodePoint(code: number): string {
-  if (code >= 0x80 && code <= 0x9f) return WINDOWS_1252.decode(Uint8Array.of(code));
+  if (code >= 0x80 && code <= 0x9f) return WINDOWS_1252[code - 0x80];
   return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "\ufffd" : String.fromCodePoint(code);
 }
 
