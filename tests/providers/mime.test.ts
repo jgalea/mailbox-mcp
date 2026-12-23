@@ -90,3 +90,16 @@ describe("buildRawMimeMessage address headers", () => {
     expect(toLine).toContain("=?utf-8?B?");
   });
 });
+
+describe("buildRawMimeMessage line endings", () => {
+  const attachments = [{ filename: "a.txt", mimeType: "text/plain", data: Buffer.from("x".repeat(200)) }];
+  const body = "one\ntwo\r\nthree\rfour\n\nfive";
+
+  for (const [label, extra] of [["plain", {}], ["html", { html: true }], ["multipart", { attachments }]] as const) {
+    it(`uses CRLF throughout a ${label} message`, () => {
+      const raw = buildRawMimeMessage({ to: ["a@example.com"], subject: "s", body, ...extra }).toString("utf-8");
+      expect(raw).toContain("one\r\ntwo\r\nthree\r\nfour\r\n\r\nfive");
+      expect(raw.replace(/\r\n/g, "")).not.toMatch(/[\r\n]/);
+    });
+  }
+});

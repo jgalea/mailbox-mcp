@@ -117,6 +117,8 @@ export function rfc5322Date(d: Date = new Date()): string {
 export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   const hasAttachments = !!opts.attachments && opts.attachments.length > 0;
   const bodyContentType = opts.html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8";
+  // RFC 5322 forbids bare CR or LF; strict IMAP servers refuse the APPEND.
+  const body = opts.body.replace(/\r\n|\r|\n/g, "\r\n");
 
   const headers: string[] = [];
   headers.push(`Date: ${rfc5322Date()}`);
@@ -133,7 +135,7 @@ export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   if (!hasAttachments) {
     headers.push(`Content-Type: ${bodyContentType}`);
     headers.push("Content-Transfer-Encoding: 8bit");
-    const raw = `${headers.join("\r\n")}\r\n\r\n${opts.body}`;
+    const raw = `${headers.join("\r\n")}\r\n\r\n${body}`;
     return Buffer.from(raw, "utf-8");
   }
 
@@ -145,7 +147,7 @@ export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   parts.push(`Content-Type: ${bodyContentType}`);
   parts.push("Content-Transfer-Encoding: 8bit");
   parts.push("");
-  parts.push(opts.body);
+  parts.push(body);
 
   for (const att of opts.attachments!) {
     const safeName = stripCRLF(att.filename);
