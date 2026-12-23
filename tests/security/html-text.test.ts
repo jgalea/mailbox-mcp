@@ -461,6 +461,7 @@ describe("text that may or may not be hidden", () => {
     ["zero height with a percentage minimum", inline("height:0;min-height:50%;overflow:hidden")],
     ["a zero-height cell shown as a block", '<p>Hello</p><table><tr><td style="display:block;height:0;overflow:hidden">' + PAYLOAD + "</td></tr></table>"],
     ["a zero-height table shown as a block", '<p>Hello</p><table style="display:block;height:0;overflow:hidden"><tr><td>' + PAYLOAD + "</td></tr></table>"],
+    ["hsl white with an exponent", inline("color:hsl(0, 0%, 1e2%)")],
     ["an overflowing hsl white", inline("color:hsl(0, 0%, 900%)")],
     ["hsl white", inline("color:hsl(0, 0%, 100%)")],
     ["hwb white", inline("color:hwb(0 100% 0%)")],
@@ -479,6 +480,11 @@ describe("text that may or may not be hidden", () => {
     ["clipping set under an unknown media feature", hello("@media (hover:hover){.h{overflow:hidden}}", '<p class="h" style="height:0">' + PAYLOAD + "</p>")],
     ["positioning set under an unknown media feature", hello("@media (hover:hover){.h{position:absolute}}", '<p class="h" style="left:-9999px">' + PAYLOAD + "</p>")],
     ["black on a black set under an unknown media feature", hello("@media (hover:hover){.h{background:#000}}")],
+    ["a nested rule that a later one would undo", hello(".o{.h{display:none}.x{display:block}}", '<div class="o"><p class="h">' + PAYLOAD + "</p></div>")],
+    ["a nested sibling rule", hello(".o{& + .h{display:none}}", '<p class="o"></p><p class="h">' + PAYLOAD + "</p>")],
+    ["a rule after a stray semicolon", hello("@media screen{;.h{display:none}}")],
+    ["the first of two colours that may apply", hello("@media (hover:hover){.h{color:#fff}}@media (foo:bar){.h{color:#111}}")],
+    ["a relative hsl colour", inline("color:hsl(from white h s l)")],
     ["a nested at-rule", hello(".h{color:#111;@media screen{display:none}}")],
     ["a colour we cannot work out under an unknown media feature", hello("@media (hover:hover){.h{color:oklch(1 0 0)}}")],
     ["a colour we cannot work out", inline("color:oklch(1 0 0)")],
@@ -506,6 +512,7 @@ describe("text that may or may not be hidden", () => {
     ["hsl text on an hsl background", '<div style="background:hsl(210,100%,20%);color:hsl(0,0%,100%)">Sale</div>'],
     ["a white button under an unknown media feature", "<style>@media (hover:hover){.b{color:#fff}}</style><a class=b style='background:#036;color:#fff'>Sale</a>"],
     ["an animation that starts out of sight", "<style>@keyframes in{from{opacity:0}to{opacity:1}}</style><p>Sale</p>"],
+    ["a striped table", "<style>tr:nth-child(odd){background:#eee}tr:nth-child(even){background:#fff}</style><table><tr><td>Sale</td></tr></table>"],
     ["an Outlook-only hide", '<a style="background:#e4405f;color:#fff;mso-hide:all">Sale</a>'],
   ])("does not warn about %s", (_name, html) => {
     expect(htmlToVisibleText(html)).toEqual({ text: "Sale", hiddenChars: 0, doubtfulChars: 0 });
