@@ -60,6 +60,7 @@ export type FenceKind = "body" | "subject";
 export class ResponseFence {
   readonly nonce: string;
   hiddenTextChars = 0;
+  doubtfulTextChars = 0;
   invisibleChars = 0;
   /** Every message rendered in this response, with whatever the provider could vouch for, so the registry can apply the untrusted-read lock. */
   readonly evidence: Array<{ from: string; auth?: SenderAuth }> = [];
@@ -83,6 +84,7 @@ export class ResponseFence {
     if (!isHtml) return this.content(text);
     const visible = htmlToVisibleText(text);
     this.hiddenTextChars += visible.hiddenChars;
+    this.doubtfulTextChars += visible.doubtfulChars;
     return this.content(visible.text);
   }
 
@@ -101,6 +103,9 @@ export class ResponseFence {
     const out: string[] = [];
     if (this.hiddenTextChars > 0) {
       out.push(`Warning: this email contained ${this.hiddenTextChars} characters of hidden text (not visible in a mail client), which were removed. Hidden text is a common prompt-injection technique.`);
+    }
+    if (this.doubtfulTextChars > 0) {
+      out.push(`Warning: ${this.doubtfulTextChars} characters of this email may not be visible in a mail client. They were kept in the text, because it could not be worked out whether they are hidden.`);
     }
     if (this.invisibleChars > 0) {
       out.push(`Warning: ${this.invisibleChars} invisible characters (zero-width or bidirectional controls) were removed from this email. Invisible characters are a common prompt-injection technique.`);

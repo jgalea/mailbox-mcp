@@ -137,6 +137,14 @@ describe("HTML bodies through the fence", () => {
     expect(f.warnings()[0]).toMatch(/hidden text/);
   });
 
+  it("warns about text that may be hidden, and keeps it", () => {
+    const f = new ResponseFence();
+    const out = f.body('<div style="background:#fff url(https://example.com/a.png);color:#fff">Summer sale</div>', true);
+    expect(out).toContain("Summer sale");
+    expect(f.hiddenTextChars).toBe(0);
+    expect(f.warnings()).toEqual([expect.stringMatching(/^Warning: 11 characters of this email may not be visible/)]);
+  });
+
   it("leaves plain text bodies untouched", () => {
     const f = new ResponseFence();
     expect(f.body("<not html> just text", false)).toContain("<not html> just text");

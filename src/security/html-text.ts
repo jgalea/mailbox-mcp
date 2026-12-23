@@ -6,6 +6,8 @@
 export interface VisibleText {
   text: string;
   hiddenChars: number;
+  /** Characters kept in the text that some mail clients may hide. */
+  doubtfulChars: number;
 }
 
 const words = (list: string) => list.split(" ");
@@ -92,6 +94,18 @@ function hexColor(digits: string): Paint | undefined {
   return [r, g, b, a / 255];
 }
 
+function hueColor(kind: string, parts: string[]): Paint | null {
+  const [h, x, y, a = 1] = parts.map((p, i) => (p === "none" ? 0 : /^[-+.\d]+(?:%|deg)?$/.test(p) ? parseFloat(p) / (i === 3 && !p.endsWith("%") ? 1 : i ? 100 : 1) : NaN));
+  if (parts.length < 3 || parts.length > 4 || [h, x, y, a].some(Number.isNaN)) return null;
+  const [s, l] = kind === "hsl" ? [x, y] : [1, 0.5];
+  const channel = (n: number) => {
+    const k = (((n + h / 30) % 12) + 12) % 12;
+    const c = l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return 255 * (kind === "hsl" ? c : x + y >= 1 ? x / (x + y) : c * (1 - x - y) + x);
+  };
+  return [channel(0), channel(8), channel(4), a];
+}
+
 /** null is a valid colour we cannot work out; undefined is an invalid one, which a client ignores. */
 function parseColor(v: string): Paint | null | undefined {
   if (v === "transparent") return TRANSPARENT;
@@ -105,7 +119,10 @@ function parseColor(v: string): Paint | null | undefined {
     const [r, g, b] = n.map((x, i) => Math.min(255, Math.max(0, parts[i].endsWith("%") ? x * 2.55 : x)));
     return [r, g, b, parts.length < 4 ? 1 : n[3] / (parts[3].endsWith("%") ? 100 : 1)];
   }
-  return /^(?:rgba?|hsla?|hwb|(?:ok)?l(?:ab|ch)|color|color-mix|light-dark|var)\(/.test(v) ? null : undefined;
+  const hue = /^(hsl|hwb)a?\(([^()]*)\)?$/.exec(v);
+  if (hue) return hueColor(hue[1], hue[2].split(/[\s,/]+/).filter(Boolean));
+  if (!/^(?:rgba?|hsla?|hwb|(?:ok)?l(?:ab|ch)|color|color-mix|light-dark|var)\(/.test(v)) return undefined;
+  return /\/ ?(?:0|0?\.0+|0\.)%? ?\)$/.test(v) ? TRANSPARENT : null;
 }
 
 /** The bgcolor, color and text attributes: the hash is optional, and any other text is still some colour. */
@@ -197,6 +214,7 @@ type Length = { n: number; unit: string };
 
 // Mail is judged on one screen: a desktop, in light colours.
 const SCREEN_WIDTH = 1000;
+const SCREEN_HEIGHT = 800;
 const PX_PER_UNIT: Record<string, number> = { "": 1, px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 37.8, mm: 3.78, q: 0.945, vw: 10, vh: 10, vmin: 10, vmax: 10 };
 const EM_PER_UNIT: Record<string, number> = { em: 1, "%": 0.01, ex: 0.5, ch: 0.5 };
 
@@ -221,9 +239,11 @@ const BOX_PROPS = new Map(words(
 ).map((name) => [name, name.replace(/-(.)/, (_, ch: string) => ch.toUpperCase()) as BoxProp]));
 
 interface Props extends Record<BoxProp, Length | null> {
-  displayNone: boolean;
+  display: string;
   /** Hidden by something a later display or visibility declaration cannot undo. */
   gone: boolean;
+  /** Hidden by a rule that may not apply. */
+  doubtful: boolean;
   invisible: boolean | null;
   opacity: number;
   fontSize: Length;
@@ -234,6 +254,8 @@ interface Props extends Record<BoxProp, Length | null> {
   scaledAway: boolean;
   color: Paint | null | "inherit";
   textFill: Paint | null | "inherit";
+  /** The colour set by a rule that may not apply. */
+  doubtfulColor: Paint;
   /** Perhaps coloured by a rule there was no budget left to check. */
   recolored: boolean;
   backgroundColor: Paint | null;
@@ -268,7 +290,11 @@ const FONT_SIZES: Record<string, Length> = {
   smaller: { n: 0.83, unit: "em" }, larger: { n: 1.2, unit: "em" }, inherit: { n: 1, unit: "em" }, unset: { n: 1, unit: "em" }, revert: { n: 1, unit: "em" },
 };
 for (const name of words("xx-small x-small small medium large x-large xx-large xxx-large initial")) FONT_SIZES[name] = { n: 16, unit: "px" };
-const DISPLAY = /^(?:none|contents|block|inline|flex|grid|flow|flow-root|ruby|run-in|list-item|table|inherit|initial|unset|revert|(?:inline|table|ruby|-webkit|-moz|-ms)-[a-z-]+)(?: [a-z- ]+)?$/;
+// Only values that clients accept: any other leaves an earlier display:none in force.
+const DISPLAY = new RegExp(
+  "^(?:none|contents|block|inline|flow|flow-root|list-item|ruby|ruby-text|inherit|initial|unset|revert|(?:inline-)?(?:flex|grid|table)|inline-block|" +
+  "table-(?:row|cell|caption|column|(?:row|header|footer|column)-group)|-webkit-(?:inline-)?(?:box|flex)|(?:block|inline) (?:flow|flow-root|flex|grid|table|ruby))$",
+);
 const BACKGROUND_KEYWORD = /^(?:(?:no-)?repeat(?:-[xy])?|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|none|(?:border|padding|content)-box|text)$/;
 const IMAGE = /^(?:url|image|element|var|(?:-[a-z]+-)?(?:image-set|cross-fade|gradient|(?:repeating-)?(?:linear|radial|conic)-gradient))\(/;
 
@@ -319,7 +345,7 @@ function setProperty(name: string, v: string, set: Setter): void {
       return set("paddingBottom", bottom);
     }
     case "display":
-      return set("displayNone", DISPLAY.test(v) ? v === "none" : undefined);
+      return set("display", DISPLAY.test(v) ? v : undefined);
     case "visibility":
       if (v === "hidden" || v === "collapse") return set("invisible", true);
       return set("invisible", v === "visible" || v === "initial" ? false : defaulting ? null : undefined);
@@ -428,6 +454,7 @@ const SELECTOR_PIECE = new RegExp(
 const OTHER_STATE = /^(?:hover|active|focus.*|visited|target|before|after|first-l.*|selection|marker|placeholder|backdrop)$/;
 const MAX_SELECTOR_LENGTH = 10_000;
 const MAX_COMPOUNDS = 100;
+const MAX_NESTING = 5;
 
 /** Undefined for a selector that is invalid or never applies; exact is false when only part of it is understood. */
 function parseSelector(selector: string): { parts: Compound[]; exact: boolean } | undefined {
@@ -502,17 +529,27 @@ function worstCase(declared: Declared): Declared {
   return worst;
 }
 
-const UNKNOWN_BACKGROUND: Declared = { backgroundColor: { value: null, rank: INLINE_RANK - 1 } };
+/** All that is kept of a rule that may not apply: the text it would hide or recolour is shown, with a warning. */
+function doubtfulCase(declared: Declared): Declared {
+  const doubt: Declared = {};
+  if (paintsBackground(declared)) doubt.backgroundImage = { value: true, rank: INLINE_RANK - 1 };
+  const color = (declared.textFill ?? declared.color)?.value;
+  if (color && color !== "inherit") doubt.doubtfulColor = { value: color, rank: 0 };
+  if (textHidden(computeStyle({ ...PAGE_STYLE, background: undefined }, "", declared))) doubt.doubtful = { value: true, rank: 0 };
+  return doubt;
+}
 
-function addRule(sheet: Stylesheet, selectors: string, block: string): void {
+function addRule(sheet: Stylesheet, selectors: string, block: string, certain: boolean): void {
   const declared = parseDeclarations(block, sheet.ruleCount++);
   if (!Object.keys(declared).length) return;
   const worst = worstCase(declared);
+  const doubt = doubtfulCase(declared);
   for (const raw of splitTopLevel(selectors, ",")) {
     const selector = raw.replace(/\s+/g, " ");
     const parsed = parseSelector(selector);
-    // All that is kept of a rule we cannot check is that the background may be another colour.
-    if (!parsed || (!parsed.exact && !paintsBackground(declared))) continue;
+    if (!parsed) continue;
+    const applies = certain && parsed.exact;
+    if (!applies && !Object.keys(doubt).length) continue;
     const target = parsed.parts[parsed.parts.length - 1];
     const parts = parsed.exact ? parsed.parts : [{ ...target, join: "" }];
     const key = compoundKey(target);
@@ -525,37 +562,82 @@ function addRule(sheet: Stylesheet, selectors: string, block: string): void {
       for (const part of parts.slice(0, -1)) sheet.ancestorKeys.add(compoundKey(part));
       sheet.usesSiblings ||= parts.some(({ join }) => join === "+" || join === "~");
     }
-    mergeDeclared(rule.declared, parsed.exact ? declared : UNKNOWN_BACKGROUND, parsed.exact ? specificityOf(parts) * SPECIFICITY_RANK : 0);
-    mergeDeclared(bucket.worst, parsed.exact ? worst : UNKNOWN_BACKGROUND);
+    mergeDeclared(rule.declared, applies ? declared : doubt, applies ? specificityOf(parts) * SPECIFICITY_RANK : 0);
+    mergeDeclared(bucket.worst, applies ? worst : doubt);
   }
 }
 
-function mediaApplies(list: string): boolean {
-  return list.replace(/\s+/g, " ").toLowerCase().split(",").some((query) => query.trim().split(" and ").every((term) => {
-    const limit = /^\( ?(min|max)-width ?: ?([^() ]+) ?\)$/.exec(term);
-    const width = limit && parseLength(limit[2]);
-    if (width) return limit[1] === "min" ? toPx(width, 16, 16) <= SCREEN_WIDTH : toPx(width, 16, 16) >= SCREEN_WIDTH;
-    return /^(?:(?:only )?(?:all|screen)|\( ?prefers-color-scheme ?: ?light ?\)|)$/.test(term);
-  }));
+/** Undefined when we cannot tell. */
+type Verdict = boolean | undefined;
+const not = (verdict: Verdict): Verdict => (verdict === undefined ? undefined : !verdict);
+
+function mediaFeature(term: string): Verdict {
+  if (/^(?:all|screen|)$/.test(term)) return true;
+  if (/^[\w-]+$/.test(term)) return false;
+  const [, name, op, value] = /^\( ?([a-z-]+) ?([:<>]=?) ?([^()<>=]+?) ?\)$/.exec(term) ?? [];
+  const [, bound, side] = /^(min-|max-)?(?:device-)?(width|height)$/.exec(name ?? "") ?? [];
+  const limit = side && parseLength(value);
+  if (limit && !!bound === (op === ":")) {
+    const room = (side === "width" ? SCREEN_WIDTH : SCREEN_HEIGHT) - toPx(limit, 16, 16);
+    return bound === "min-" || op[0] === ">" ? room > 0 || (room === 0 && op !== ">") : room < 0 || (room === 0 && op !== "<");
+  }
+  if (op !== ":") return undefined;
+  if (name === "orientation") return value === "landscape";
+  return name === "prefers-color-scheme" ? value === "light" : undefined;
 }
 
-function parseStylesheet(source: string, into: Stylesheet): void {
+function mediaApplies(list: string): Verdict {
+  const queries = list.replace(/\s+/g, " ").toLowerCase().split(",").map((raw) => {
+    const [, modifier, query] = /^(only |not )?(.*)$/s.exec(raw.trim())!;
+    const terms = query.split(" and ").map(mediaFeature);
+    const verdict = terms.includes(false) ? false : terms.includes(undefined) ? undefined : true;
+    return modifier === "not " ? not(verdict) : verdict;
+  });
+  return queries.includes(true) ? true : queries.includes(undefined) ? undefined : false;
+}
+
+/** Checks one declaration, and only for the properties read here. */
+function supportsApplies(condition: string): Verdict {
+  const [, negated, name, value] = /^(not ?)?\( ?([a-z-]+) ?: ?([^()]+?) ?\)$/.exec(condition.replace(/\s+/g, " ").trim().toLowerCase()) ?? [];
+  let known: Verdict;
+  if (name) setProperty(name, value, (_, parsed) => { if (parsed !== undefined) known = true; });
+  return negated ? not(known) : known;
+}
+
+function blockApplies(prelude: string): Verdict {
+  const [, name, condition] = /^@([\w-]+)([^]*)$/.exec(prelude) ?? [];
+  switch (name?.toLowerCase()) {
+    case "layer": return true;
+    case "media": return mediaApplies(condition);
+    case "supports": return supportsApplies(condition);
+    default: return false;
+  }
+}
+
+function parseStylesheet(source: string, into: Stylesheet, media: Verdict): void {
   const css = stripCssComments(source).replace(/<!--|-->/g, " ");
-  let nested = 0;
+  /** Whether each block we are in is certain to apply. Not every client reads rules nested in another rule. */
+  const certain = [media === true];
   for (let pos = 0; pos < css.length;) {
     while (/\s/.test(css[pos] ?? "")) pos++;
     const atRule = css[pos] === "@";
+    const nested = certain.length > 1;
     const open = findTopLevel(css, pos, (atRule ? "{;" : "{") + (nested ? "}" : ""));
     const prelude = css.slice(pos, open);
     pos = open + 1;
-    if (css[open] === "}") nested--;
+    if (css[open] === "}") certain.pop();
     if (css[open] !== "{") continue;
-    if (/^@(?:supports|layer)\b/i.test(prelude) || (/^@media\b/i.test(prelude) && mediaApplies(prelude.slice(6)))) {
-      nested++;
+    const verdict = atRule && blockApplies(prelude);
+    if (verdict !== false) {
+      certain.push(certain[certain.length - 1] && verdict === true);
       continue;
     }
-    pos = findTopLevel(css, pos, "}") + 1;
-    if (!atRule) addRule(into, prelude, css.slice(open + 1, pos - 1));
+    const end = findTopLevel(css, pos, "}");
+    const block = css.slice(pos, end);
+    const inRule = block.includes("{") && !atRule && certain.length < MAX_NESTING;
+    if (!atRule) addRule(into, prelude.slice(prelude.lastIndexOf(";") + 1).replace(/& ?/g, ""), block, certain[certain.length - 1]);
+    if (inRule) certain.push(false);
+    else pos = end + 1;
   }
 }
 
@@ -573,12 +655,16 @@ interface Style {
   textFill?: Paint | null;
   recolored: boolean;
   background?: Paint;
+  /** An image, or a rule that may not apply, may cover the background. */
+  covered: boolean;
+  doubtful: boolean;
+  doubtfulColor?: Paint;
   preserve: boolean;
 }
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, preserve: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
@@ -607,34 +693,41 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.preserve = get("preserve") ?? parent.preserve;
 
   // Table parts grow to fit their content, whatever size they are given.
-  const clips = get("clipsOverflow") && !CELL_ELEMENTS.has(tag) && !TABLE_PARTS.has(tag);
-  const height = Math.max(Math.min(px("height", Infinity), px("maxHeight", Infinity)), px("minHeight")) + px("paddingTop") + px("paddingBottom");
-  const width = Math.max(Math.min(px("width", Infinity), px("maxWidth", Infinity)), px("minWidth")) + px("paddingLeft") + px("paddingRight");
+  const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && /^(?:table|inline-table|revert|$)/.test(get("display") ?? "");
+  const clips = get("clipsOverflow") && !grows;
+  // A percentage height has nothing to be a percentage of, so only zero counts.
+  const tall = (prop: BoxProp, missing: number) => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing));
+  // The text starts after the top and left padding, so only the other two leave room for it.
+  const height = Math.max(Math.min(tall("height", Infinity), tall("maxHeight", Infinity)), tall("minHeight", 0)) + px("paddingBottom");
+  const width = Math.max(Math.min(px("width", Infinity), px("maxWidth", Infinity)), px("minWidth")) + px("paddingRight");
   const position = get("position");
   const outOfFlow = position === "absolute" || position === "fixed";
   const offsets = [px("marginLeft") + px("paddingLeft"), px("marginTop") + px("paddingTop")];
   if (outOfFlow || position === "relative") offsets.push(px("left"), px("top"), px("right"), px("bottom"));
   style.gone ||= !!(
-    get("displayNone") || get("gone") || (clips && (height <= 1 || width <= 0)) || Math.min(...offsets) <= OFF_SCREEN ||
+    get("display") === "none" || get("gone") || (clips && (height <= 1 || width <= 0)) || Math.min(...offsets) <= OFF_SCREEN ||
     (outOfFlow && get("clipRect")) || get("clipPath") || get("scaledAway")
   );
 
   const color = get("color");
   if (color !== undefined && color !== "inherit") style.color = color;
+  if (color !== undefined || get("doubtfulColor")) style.doubtfulColor = get("doubtfulColor");
   const fill = get("textFill");
   if (fill !== undefined && fill !== "inherit") style.textFill = fill;
   style.recolored ||= !!get("recolored");
+  style.doubtful ||= !!get("doubtful");
 
   const backgroundColor = get("backgroundColor");
   const image = get("backgroundImage");
   let background = parent.background;
-  if (image || backgroundColor === null) background = undefined;
+  if (backgroundColor === null) background = undefined;
   else if (backgroundColor) background = over(backgroundColor, background);
   if (!get("clipsToText")) {
     style.background = background;
+    style.covered = !!image || (parent.covered && !(backgroundColor && backgroundColor[3] >= 1 - VISIBLE_ALPHA));
   } else if ((backgroundColor !== undefined || image) && (textPaint(style)?.[3] ?? 1) <= VISIBLE_ALPHA) {
     // The background is painted through see-through letters.
-    style[style.textFill === undefined ? "color" : "textFill"] = background ?? null;
+    style[style.textFill === undefined ? "color" : "textFill"] = image ? null : background ?? null;
   }
   return style;
 }
@@ -648,11 +741,14 @@ const UNREADABLE_FONT_PX = 1.6;
 function textHidden(style: Style): boolean {
   if (boxHidden(style) || style.fontSize <= UNREADABLE_FONT_PX || style.indent <= OFF_SCREEN) return true;
   // White text would already count as hidden, so any other colour can only match another background.
-  if (style.recolored && style.background && !sameColor(style.background, WHITE)) return true;
+  if (style.recolored && style.background && !style.covered && !sameColor(style.background, WHITE)) return true;
   const paint = textPaint(style);
   if (!paint) return false;
-  if (paint[3] <= VISIBLE_ALPHA) return true;
-  return !!style.background && sameColor(over(paint, style.background)!, style.background);
+  return paint[3] <= VISIBLE_ALPHA || (!style.covered && matchesBackground(style));
+}
+
+function matchesBackground(style: Style, paint = textPaint(style)): boolean {
+  return !!paint && !!style.background && sameColor(over(paint, style.background)!, style.background);
 }
 
 const LATIN1_ENTITIES =
@@ -823,7 +919,8 @@ function readPageSetup(html: string): { sheet: Stylesheet; roots: Record<"html" 
       const root = roots[token.tag];
       for (const [name, value] of token.attrs) if (!root.has(name)) root.set(name, value);
     } else if (token.kind === "raw" && token.tag === "style") {
-      if (mediaApplies(token.attrs.get("media") ?? "") && /^(?:text\/css)?$/i.test(token.attrs.get("type") ?? "")) parseStylesheet(token.text, sheet);
+      const media = mediaApplies(token.attrs.get("media") ?? "");
+      if (media !== false && /^(?:text\/css)?$/i.test(token.attrs.get("type") ?? "")) parseStylesheet(token.text, sheet, media);
     }
   }
   return { sheet, roots };
@@ -855,6 +952,7 @@ export function htmlToVisibleText(html: string): VisibleText {
   const openAt = new Map<string, number[]>();
   let budget = WORK_BUDGET;
   let hiddenChars = 0;
+  let doubtfulChars = 0;
 
   const out: string[] = [];
   let breaks = 0;
@@ -937,7 +1035,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     const { tag, attrs } = el;
     const declared: Declared = {};
     const hint = setter(declared, HINT_RANK);
-    if (attrs.has("hidden")) hint("displayNone", true);
+    if (attrs.has("hidden")) hint("display", "none");
     if (attrs.get("aria-hidden")?.trim().toLowerCase() === "true" || NEVER_RENDERED.has(tag)) hint("gone", true);
     if (tag === "pre" || LITERAL_TEXT.has(tag)) hint("preserve", true);
     if (tag === "a" && attrs.has("href")) hint("color", LINK_BLUE);
@@ -1086,6 +1184,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
+    if (style.doubtful || (style.covered && matchesBackground(style)) || matchesBackground(style, style.doubtfulColor ?? null)) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
@@ -1149,5 +1248,5 @@ export function htmlToVisibleText(html: string): VisibleText {
   }
   truncate(0).reverse().forEach(endLink);
 
-  return { text: out.join("").trimEnd(), hiddenChars };
+  return { text: out.join("").trimEnd(), hiddenChars, doubtfulChars };
 }

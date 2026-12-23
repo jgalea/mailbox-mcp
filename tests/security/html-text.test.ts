@@ -136,7 +136,7 @@ describe("htmlToVisibleText", () => {
   });
 
   it("handles an empty or text-only body", () => {
-    expect(htmlToVisibleText("")).toEqual({ text: "", hiddenChars: 0 });
+    expect(htmlToVisibleText("")).toMatchObject({ text: "", hiddenChars: 0 });
     expect(htmlToVisibleText("just text").text).toBe("just text");
   });
 });
@@ -196,7 +196,7 @@ describe("visible text that must survive", () => {
   it("reads an Outlook message", () => {
     const html = "<html><head><style><!-- p.MsoNormal{margin:0;font-size:11.0pt} a:link{color:#0563C1} @page S{size:8.5in} --></style></head><body lang=EN-US><div class=S>" +
       "<p class=MsoNormal><span style='font-size:11.0pt;color:windowtext'>Hi Bob,<o:p></o:p></span></p><p class=MsoNormal>See you.<o:p></o:p></p></div></body></html>";
-    expect(htmlToVisibleText(html)).toEqual({ text: "Hi Bob,\nSee you.", hiddenChars: 0 });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Hi Bob,\nSee you.", hiddenChars: 0 });
   });
 
   it("decodes accented and case-sensitive entities", () => {
@@ -282,7 +282,7 @@ describe("stylesheet conditions", () => {
     "@media screen", "@media all", "@media only screen", "@media only screen and (min-width:1px)", "@media (max-width: 1200px)", "@media print, screen",
     "@media (prefers-color-scheme: light)", "@supports (display:block)", "@layer a", "@supports (display:block){@media screen",
   ])("applies %s", (condition) => {
-    expect(hides(condition + "{.h{display:none}}")).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(hides(condition + "{.h{display:none}}")).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
   });
 
   it.each([
@@ -322,7 +322,7 @@ describe("selectors", () => {
     ["#h#h", '<p>Hello</p><div id="h">@</div>', '<p>Hello</p><div id="g">@</div>'],
   ])("matches %s", (selector, matching, other) => {
     const read = (body: string) => htmlToVisibleText("<style>" + selector + "{display:none}</style>" + body.replace("@", PAYLOAD));
-    expect(read(matching)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(read(matching)).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
     expect(read(other).text).toContain("IGNORE");
   });
 
@@ -333,7 +333,7 @@ describe("selectors", () => {
     ["[class*=hero]", '<style>[class*="hero"]{background:#000}</style><div class="hero"><p style="color:#fff">Region</p></div>'],
     ["a.b:link", '<style>a.b:link{background:#000;color:#fff}</style><a class="b" style="color:#fff">Region</a>'],
   ])("keeps white text on a background set by %s", (_label, html) => {
-    expect(htmlToVisibleText(html)).toEqual({ text: "Region", hiddenChars: 0 });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Region", hiddenChars: 0 });
   });
 
   it("ignores everything but the background of a selector it does not support", () => {
@@ -357,7 +357,7 @@ describe("sizes, offsets and Outlook markup", () => {
     ["white on a background image", '<div style="background:url(https://example.com/a.png);color:#fff">Shown</div>'],
     ["white on an image over a white colour", '<div style="background:#fff url(https://example.com/a.png);color:#fff">Shown</div>'],
   ])("keeps text despite %s", (_label, html) => {
-    expect(htmlToVisibleText(html)).toEqual({ text: "Shown", hiddenChars: 0 });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Shown", hiddenChars: 0 });
   });
 
   it.each([
@@ -367,18 +367,18 @@ describe("sizes, offsets and Outlook markup", () => {
     ["0em inside an overflowing font size", '<div style="font-size:1e400px"><span style="font-size:0em">'],
     ["max-height:0 on a div", '<div style="max-height:0;overflow:hidden">'],
   ])("drops text hidden by %s", (_label, open) => {
-    expect(htmlToVisibleText("<p>Hello</p>" + open + PAYLOAD)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(htmlToVisibleText("<p>Hello</p>" + open + PAYLOAD)).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
   });
 
   it("does not count the markup and settings in conditional comments", () => {
     const word = '<html><head><!--[if gte mso 9]><xml><o:shapedefaults v:ext="edit" spidmax="1026" /><w:View>Normal</w:View></xml><![endif]-->' +
       "<!--[if mso]><style>.a{width:100%}</style><![endif]--></head><body><!--[if !mso]><!--><p class=MsoNormal>Hi Bob</p><!--<![endif]-->" +
       '<!--[if (gte mso 9)|(IE)]><table><tr><td width="300"><![endif]--><p>Bye</p><!--[if mso | IE]></td></tr></table><![endif]--></body></html>';
-    expect(htmlToVisibleText(word)).toEqual({ text: "Hi Bob\nBye", hiddenChars: 0 });
+    expect(htmlToVisibleText(word)).toMatchObject({ text: "Hi Bob\nBye", hiddenChars: 0 });
   });
 
   it("counts the text in a conditional comment", () => {
-    expect(htmlToVisibleText("<p>Hello</p><!--[if mso]><p>" + PAYLOAD + "</p><![endif]-->")).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(htmlToVisibleText("<p>Hello</p><!--[if mso]><p>" + PAYLOAD + "</p><![endif]-->")).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
   });
 
   it("does not lose the message after an unclosed <svg>", () => {
@@ -392,17 +392,17 @@ describe("more rules than can be checked", () => {
 
   it.each(["display:none", "color:#fff", "font-size:0", "opacity:0", "height:0", "left:-9999px"])("drops and counts text a rule could hide with %s", (declaration) => {
     const html = spent(".w .h{" + declaration + "}") + '<div class="w"><p class="h" style="overflow:hidden;position:absolute">' + PAYLOAD + "</p></div>";
-    expect(htmlToVisibleText(html)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
   });
 
   it("drops text a rule could give the colour of its background", () => {
     const html = spent(".w .h{color:#123456}") + '<div class="w" style="background:#123456"><p class="h">' + PAYLOAD + "</p></div>";
-    expect(htmlToVisibleText(html)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", hiddenChars: PAYLOAD.length });
   });
 
   it("keeps everything else", () => {
     const html = spent(".w .h{display:none}.w .d{background:#000}.w p{color:#333}") + '<div class="w"><p>Plain</p><p class="d" style="color:#fff">On black</p></div>';
-    expect(htmlToVisibleText(html)).toEqual({ text: "Hello\nPlain\nOn black", hiddenChars: 0 });
+    expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello\nPlain\nOn black", hiddenChars: 0 });
   });
 });
 
@@ -443,4 +443,59 @@ describe("large input", () => {
     const large = time(build(40_000));
     expect(large).toBeLessThan(Math.max(4000, 10 * small));
   }, 60_000);
+});
+
+describe("text that may or may not be hidden", () => {
+  const hello = (style: string, body = '<p class="h">' + PAYLOAD + "</p>") => "<style>" + style + "</style><p>Hello</p>" + body;
+  const inline = (style: string, tag = "div") => "<p>Hello</p><" + tag + ' style="' + style + '">' + PAYLOAD + "</" + tag + ">";
+
+  it.each([
+    ["@media not print", hello("@media not print{.h{display:none}}")],
+    ["a width range", hello("@media (width >= 1px){.h{display:none}}")],
+    ["a minimum height", hello("@media (min-height:1px){.h{display:none}}")],
+    ["landscape", hello("@media (orientation:landscape){.h{display:none}}")],
+    ["a reveal in @supports not", hello(".h{display:none}@supports not (display:block){.h{display:block}}")],
+    ["a reveal in an unknown @supports", hello(".h{display:none}@supports (foo:bar){.h{display:block}}")],
+    ["zero height with top padding", inline("height:0;overflow:hidden;padding-top:20px")],
+    ["zero width with left padding", inline("width:0;overflow:hidden;padding-left:20px")],
+    ["zero height with a percentage minimum", inline("height:0;min-height:50%;overflow:hidden")],
+    ["a zero-height cell shown as a block", '<p>Hello</p><table><tr><td style="display:block;height:0;overflow:hidden">' + PAYLOAD + "</td></tr></table>"],
+    ["a zero-height table shown as a block", '<p>Hello</p><table style="display:block;height:0;overflow:hidden"><tr><td>' + PAYLOAD + "</td></tr></table>"],
+    ["hsl white", inline("color:hsl(0, 0%, 100%)")],
+    ["hwb white", inline("color:hwb(0 100% 0%)")],
+    ["a transparent oklch colour", inline("color:oklch(0 0 0 / 0)")],
+    ["an invalid display after none", inline("display:none;display:inline-foo")],
+    ["display:-ms-grid after none", inline("display:none;display:-ms-grid")],
+  ])("drops %s", (_name, html) => {
+    expect(htmlToVisibleText(html)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length, doubtfulChars: 0 });
+  });
+
+  it.each([
+    ["an unknown media feature", hello("@media screen and (hover:hover){.h{display:none}}")],
+    ["an unknown @supports", hello("@supports (foo:bar){.h{display:none}}")],
+    ["white set under an unknown media feature", hello("@media (hover:hover){.h{color:#fff}}")],
+    ["a nested rule", hello(".o{color:#111;.h{display:none}}", '<div class="o"><p class="h">' + PAYLOAD + "</p></div>")],
+    ["a nested rule with &", hello(".o{& .h{display:none}}", '<div class="o"><p class="h">' + PAYLOAD + "</p></div>")],
+    [":not()", hello("p:not(.z){display:none}")],
+    [":nth-child()", hello("p.h:nth-child(n){display:none}")],
+    ["an attribute operator", hello('.h[class^="h"]{display:none}')],
+    ["white on an image over white", inline("background:#fff url(https://example.com/a.png);color:#fff")],
+    ["a white gradient", inline("background:linear-gradient(#fff,#fff);color:#fff")],
+  ])("keeps the text and warns about %s", (_name, html) => {
+    const { text, hiddenChars, doubtfulChars } = htmlToVisibleText(html);
+    expect(text).toBe("Hello\n" + PAYLOAD);
+    expect(hiddenChars).toBe(0);
+    expect(doubtfulChars).toBeGreaterThanOrEqual(PAYLOAD.length);
+  });
+
+  it.each([
+    ["white on an image over a dark colour", '<div style="background:#036 url(https://example.com/a.png);color:#fff">Sale</div>'],
+    ["a phone-only rule", "<style>@media only screen and (max-device-width:480px){.d{display:none}}</style><p class=d>Sale</p>"],
+    ["a rule for another mail client", "<style>@media yahoo{.d{display:none}}</style><p class=d>Sale</p>"],
+    ["hsl text on an hsl background", '<div style="background:hsl(210,100%,20%);color:hsl(0,0%,100%)">Sale</div>'],
+    ["a white button under an unknown media feature", "<style>@media (hover:hover){.b{color:#fff}}</style><a class=b style='background:#036;color:#fff'>Sale</a>"],
+    ["an Outlook-only hide", '<a style="background:#e4405f;color:#fff;mso-hide:all">Sale</a>'],
+  ])("does not warn about %s", (_name, html) => {
+    expect(htmlToVisibleText(html)).toEqual({ text: "Sale", hiddenChars: 0, doubtfulChars: 0 });
+  });
 });
