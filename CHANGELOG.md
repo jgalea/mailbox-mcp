@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `set_vacation` refuses on `draftsOnly` accounts and on accounts with `approval: "external"`, where an auto-reply would send mail nobody reviewed.
+
 ## 0.16.0 — 2026-12-24
 
 ### Fixed

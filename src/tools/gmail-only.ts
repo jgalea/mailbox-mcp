@@ -1,5 +1,5 @@
 import { Readable } from "node:stream";
-import { registerTool, sanitizeErrorMessage } from "./registry.js";
+import { lookupAccount, registerTool, sanitizeErrorMessage } from "./registry.js";
 import { redactTokens, stripFencing } from "../security/sanitize.js";
 import { deliver, gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
 import { buildEmailBuffer, shouldUseMediaUpload, type GmailEncodeOptions, type GmailProvider } from "../providers/gmail.js";
@@ -224,7 +224,7 @@ function vacationTime(value: string, end: boolean): number | null {
 }
 
 registerTool(
-  { name: "set_vacation", description: "Configure vacation auto-reply",
+  { name: "set_vacation", description: "Configure vacation auto-reply. Refuses on draftsOnly accounts and accounts whose sends need approval.",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Account alias" }, enabled: { type: "boolean", description: "Enable or disable auto-reply" },
       subject: { type: "string", description: "Auto-reply subject" }, body: { type: "string", description: "Auto-reply body (HTML)" },
@@ -234,6 +234,11 @@ registerTool(
       domain_only: { type: "boolean", description: "Only reply to same domain" },
     }, required: ["account", "enabled"] } },
   async (args, ctx) => {
+    const config = lookupAccount(ctx, args.account as string);
+    const mode = config?.draftsOnly ? "draftsOnly" : config?.approval === "external" ? 'approval: "external"' : null;
+    if (mode) {
+      return { content: [{ type: "text", text: `Refused: account "${args.account}" is configured ${mode}, and an auto-reply sends mail that nobody reviews. Nothing was changed. The user can set it in Gmail, under Settings, Vacation responder.` }], isError: true };
+    }
     const gmail = getGmailApi(await ctx.getProvider(args.account as string));
     const settings: Record<string, any> = { enableAutoReply: args.enabled as boolean };
     if (args.subject) settings.responseSubject = args.subject as string;

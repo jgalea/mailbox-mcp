@@ -168,6 +168,30 @@ describe("gmail-only tools", () => {
     expect(patch).toHaveBeenCalledWith({ userId: "me", sendAsEmail: "user@example.com", requestBody: { signature: "<b>x</b>" } });
   });
 
+  describe("set_vacation on accounts that may not send on their own", () => {
+    const set = (config: Record<string, unknown>, enabled = true) => {
+      ctx.accountManager.getAccount = vi.fn().mockReturnValue({ provider: "gmail", email: "user@example.com", ...config });
+      return handleToolCall("set_vacation", { account: "personal", enabled, body: "Away" }, ctx);
+    };
+    const update = () => mockProvider.gmailApi.users.settings.updateVacation;
+
+    it.each([
+      ["draftsOnly", { draftsOnly: true }, true],
+      ["approval", { approval: "external" }, true],
+      ["draftsOnly, when switching it off", { draftsOnly: true }, false],
+    ])("refuses on %s", async (_name, config, enabled) => {
+      const result = await set(config, enabled);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/^Refused: account "personal" is configured (draftsOnly|approval: "external")/);
+      expect(update()).not.toHaveBeenCalled();
+    });
+
+    it("still works on other accounts", async () => {
+      expect((await set({})).content[0].text).toBe("Vacation auto-reply enabled.");
+      expect(update()).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("set_vacation dates", () => {
     const set = (args: Record<string, unknown>) => handleToolCall("set_vacation", { account: "personal", enabled: true, body: "Away", ...args }, ctx);
 
