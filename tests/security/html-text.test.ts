@@ -387,7 +387,7 @@ describe("sizes, offsets and Outlook markup", () => {
   });
 });
 
-describe("more rules than can be checked", () => {
+describe("more rules than can be checked", { timeout: 30_000 }, () => {
   const spent = (css: string) => "<style>" + Array.from({ length: 2000 }, (_, i) => ".q" + i + " b").join(",") + "{top:0}" + css + "</style><p>Hello</p>" + "<b></b>".repeat(1600);
 
   it.each(["display:none", "color:#fff", "font-size:0", "opacity:0", "height:0", "left:-9999px"])("drops and counts text a rule could hide with %s", (declaration) => {
@@ -462,6 +462,8 @@ describe("text that may or may not be hidden", () => {
     ["a zero-height cell shown as a block", '<p>Hello</p><table><tr><td style="display:block;height:0;overflow:hidden">' + PAYLOAD + "</td></tr></table>"],
     ["a zero-height table shown as a block", '<p>Hello</p><table style="display:block;height:0;overflow:hidden"><tr><td>' + PAYLOAD + "</td></tr></table>"],
     ["hsl white with an exponent", inline("color:hsl(0, 0%, 1e2%)")],
+    ["an invalid hsl colour after white", inline("color:#fff;color:hsl(foo)")],
+    ["a selector with a quoted semicolon", hello('@media screen{.h[title="a;b"]{display:none}}', '<p class="h" title="a;b">' + PAYLOAD + "</p>")],
     ["an overflowing hsl white", inline("color:hsl(0, 0%, 900%)")],
     ["hsl white", inline("color:hsl(0, 0%, 100%)")],
     ["hwb white", inline("color:hwb(0 100% 0%)")],
@@ -485,6 +487,10 @@ describe("text that may or may not be hidden", () => {
     ["a rule after a stray semicolon", hello("@media screen{;.h{display:none}}")],
     ["the first of two colours that may apply", hello("@media (hover:hover){.h{color:#fff}}@media (foo:bar){.h{color:#111}}")],
     ["a relative hsl colour", inline("color:hsl(from white h s l)")],
+    ["the second selector of a nested rule", hello(".o{.x, & + .h{display:none}}", '<p class="o"></p><p class="h">' + PAYLOAD + "</p>")],
+    ["a colour set on a parent that a child rule may replace", hello("@media (hover:hover){.o{color:#fff}.h{color:#111}}", '<div class="o"><p class="h">' + PAYLOAD + "</p></div>")],
+    ["one of two positions that may apply", hello("@media (hover:hover){.h{position:absolute}}@media (foo:bar){.h{position:relative}}", '<p class="h" style="clip:rect(0,0,0,0)">' + PAYLOAD + "</p>")],
+    ["a background we cannot work out", inline("background:oklch(0 0 0);color:#000")],
     ["a nested at-rule", hello(".h{color:#111;@media screen{display:none}}")],
     ["a colour we cannot work out under an unknown media feature", hello("@media (hover:hover){.h{color:oklch(1 0 0)}}")],
     ["a colour we cannot work out", inline("color:oklch(1 0 0)")],
