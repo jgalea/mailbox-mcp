@@ -1,8 +1,9 @@
 import type { ImapFlow } from "imapflow";
 import type { Transporter } from "nodemailer";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stripCRLF } from "../security/validation.js";
 import { buildRawMimeMessage } from "./mime.js";
+import { forwardBody } from "./forward.js";
 import { ensureReplyPrefix, ensureForwardPrefix, replyAllRecipients } from "./headers.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
@@ -12,11 +13,20 @@ import type {
 
 function formatAddress(addr: { address?: string; name?: string } | undefined): string {
   if (!addr) return "";
-  return addr.name ? `${addr.name} <${addr.address}>` : addr.address ?? "";
+  const { name, address } = addr;
+  if (!name || name.toLowerCase() === address?.toLowerCase()) return address ?? "";
+  // imapflow strips the quotes, without which a comma or @ reads as a second address.
+  const phrase = /[()<>[\]:;@\\,."]/.test(name) ? `"${name.replace(/[\\"]/g, "\\$&")}"` : name;
+  return `${phrase} <${address}>`;
 }
 
 function formatAddresses(addrs: Array<{ address?: string; name?: string }> | undefined): string[] {
   return (addrs ?? []).map(formatAddress).filter(Boolean);
+}
+
+// imapflow passes an unparseable Date header through as the raw string.
+function isoDate(value: unknown): string {
+  return value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : "";
 }
 
 /**
@@ -93,6 +103,12 @@ function resolveImapFlag(name: string): ResolvedFlag {
     return { flag: canonical, invert: false };
   }
 
+  // On IMAP these are folders. Set as keywords they would change nothing the
+  // user can see while the tool reports success.
+  if (/^(inbox|trash)$/i.test(trimmed)) {
+    throw new Error(`${trimmed.toUpperCase()} is a folder on IMAP, not a label. Use archive_email to take a message out of the inbox and trash_emails to move it to Trash.`);
+  }
+
   // Unknown names pass through as IMAP keywords. RFC 3501 §2.3.2 explicitly
   // permits server-defined and user-defined keywords alongside system flags,
   // and imapflow forwards them to the server. This is a deliberate change
@@ -146,6 +162,13 @@ function findBodyNode(bodyStructure: any, partPath: string): any | undefined {
   return undefined;
 }
 
+// A single-part message has no part path from imapflow; it is addressable as "1".
+function withRootPart(node: any): any {
+  if (!node || node.part || node.childNodes) return node;
+  const mime = nodeMimeType(node);
+  return { ...node, part: "1", disposition: !mime || mime.startsWith("text/") ? node.disposition : "attachment" };
+}
+
 /** Filename advertised by an attachment node, if any. */
 function attachmentFilename(node: any): string | undefined {
   return node?.dispositionParameters?.filename ?? node?.parameters?.name;
@@ -165,22 +188,27 @@ function collectAttachmentNodes(node: any, out: any[] = []): any[] {
 /**
  * Walk a bodyStructure and return the part path of the most readable text part.
  * Prefer text/plain, fall back to text/html, skip anything marked as attachment.
+ * Text parts with a filename are used only when there is nothing else.
  */
 function findReadableTextPart(bodyStructure: any): { part: string; html: boolean } | undefined {
   if (!bodyStructure) return undefined;
-  const plain = findTextPart(bodyStructure, "text/plain");
-  if (plain) return { part: plain, html: false };
-  const html = findTextPart(bodyStructure, "text/html");
-  return html ? { part: html, html: true } : undefined;
+  for (const named of [false, true]) {
+    const plain = findTextPart(bodyStructure, "text/plain", named);
+    if (plain) return { part: plain, html: false };
+    const html = findTextPart(bodyStructure, "text/html", named);
+    if (html) return { part: html, html: true };
+  }
+  return undefined;
 }
 
-function findTextPart(node: any, target: string): string | undefined {
-  if (!node) return undefined;
-  if (nodeMimeType(node) === target && node.disposition !== "attachment" && node.part) {
+function findTextPart(node: any, target: string, named: boolean): string | undefined {
+  if (!node || nodeMimeType(node) === "message/rfc822") return undefined;
+  if (nodeMimeType(node) === target && node.disposition !== "attachment" && node.part
+      && (named || !attachmentFilename(node))) {
     return node.part;
   }
   for (const child of node.childNodes ?? []) {
-    const hit = findTextPart(child, target);
+    const hit = findTextPart(child, target, named);
     if (hit) return hit;
   }
   return undefined;
@@ -205,6 +233,7 @@ async function readStreamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer
 }
 
 const CORRESPONDENCE_MATCH_LIMIT = 50;
+const SINCE_BATCH_SIZE = 500;
 
 // imapflow hands back the requested header lines as one raw buffer; unfold
 // continuation lines and keep the Authentication-Results values in order.
@@ -219,6 +248,20 @@ function parseReferences(headers: Buffer | undefined): string {
   if (!headers) return "";
   const line = headers.toString("utf-8").replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/).find((l) => /^references:/i.test(l));
   return line ? line.replace(/^references:\s*/i, "").trim() : "";
+}
+
+// Works on latin1 so that every byte outside the edited header lines survives.
+function prepareDraftSource(source: Buffer, domain: string): { raw: Buffer; messageId: string } {
+  const text = source.toString("latin1");
+  const blank = /(^|\n)\r?\n/.exec(text);
+  const end = blank ? blank.index + blank[1].length : text.length;
+  let headers = text.slice(0, end).replace(/^(?:resent-)?bcc[ \t]*:[^\n]*\n?(?:[ \t][^\n]*\n?)*/gim, "");
+  let messageId = /^message-id[ \t]*:([^\n]*(?:\n[ \t][^\n]*)*)/im.exec(headers)?.[1].trim();
+  if (!messageId) {
+    messageId = `<${randomUUID()}@${domain}>`;
+    headers = `Message-ID: ${messageId}${text.includes("\r\n") ? "\r\n" : "\n"}${headers}`;
+  }
+  return { raw: Buffer.from(headers + text.slice(end), "latin1"), messageId };
 }
 
 function envelopeAddresses(envelope: any): string[] {
@@ -257,16 +300,13 @@ export class ImapProvider implements MailProvider {
   async searchMessages(query: string, maxResults: number = 20, folder: string = "INBOX"): Promise<EmailSummary[]> {
     const lock = await this.imap.getMailboxLock(folder);
     try {
-      const trimmed = query.trim();
-      const isWildcard = trimmed === "" || trimmed === "*";
-      const uids = isWildcard
-        ? await this.listRecentUids(maxResults)
-        : await this.searchByText(trimmed, maxResults);
+      const uids = await this.findUids(query, maxResults);
       if (uids.length === 0) return [];
 
       const messages = await this.imap.fetchAll(uids, {
         envelope: true, flags: true, bodyStructure: true, uid: true, headers: ["authentication-results"],
       }, { uid: true });
+      messages.sort((a, b) => b.uid - a.uid);
 
       return messages.map((msg: any) => ({
         id: `${folder}:${msg.uid}`,
@@ -274,9 +314,9 @@ export class ImapProvider implements MailProvider {
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
-        date: msg.envelope?.date?.toISOString() ?? "",
+        date: isoDate(msg.envelope?.date),
         labels: [],
-        hasAttachments: (msg.bodyStructure?.childNodes?.length ?? 0) > 0,
+        hasAttachments: extractImapAttachments(msg.bodyStructure).length > 0,
         auth: { authenticationResults: parseAuthResults(msg.headers) },
       }));
     } finally {
@@ -284,9 +324,21 @@ export class ImapProvider implements MailProvider {
     }
   }
 
-  async findMessageIds(query: string, folder?: string, maxResults?: number): Promise<string[]> {
-    const messages = await this.searchMessages(query, maxResults ?? 1000, folder);
-    return messages.map((m) => m.id);
+  async findMessageIds(query: string, folder: string = "INBOX", maxResults: number = Infinity): Promise<string[]> {
+    if (maxResults <= 0) return [];
+    const lock = await this.imap.getMailboxLock(folder);
+    try {
+      const uids = await this.findUids(query, maxResults);
+      return uids.map((uid) => `${folder}:${uid}`);
+    } finally {
+      lock.release();
+    }
+  }
+
+  private async findUids(query: string, maxResults: number): Promise<number[]> {
+    const trimmed = query.trim();
+    const isWildcard = trimmed === "" || trimmed === "*";
+    return isWildcard ? this.listRecentUids(maxResults) : this.searchByText(trimmed, maxResults);
   }
 
   private async searchByText(query: string, maxResults: number): Promise<number[]> {
@@ -306,8 +358,9 @@ export class ImapProvider implements MailProvider {
     // decoded text, and body search is often unindexed. Fall back to a bounded
     // client-side envelope scan so users aren't told their messages don't exist.
     if (uids.length === 0 && /[^\x00-\x7F]/.test(query)) {
-      uids = await this.clientSideEnvelopeSearch(query, maxResults);
+      uids = await this.clientSideEnvelopeSearch(query);
     }
+    if (searchResult === false && uids.length === 0) throw new Error("Server refused the search");
     return uids.slice(-maxResults).reverse();
   }
 
@@ -316,7 +369,7 @@ export class ImapProvider implements MailProvider {
    * envelope (subject, from address, from name). Capped to avoid runaway scans
    * on large mailboxes. Returns UIDs to match the searchByText contract.
    */
-  private async clientSideEnvelopeSearch(query: string, maxResults: number): Promise<number[]> {
+  private async clientSideEnvelopeSearch(query: string): Promise<number[]> {
     const status = (this.imap as any).mailbox;
     const total = status?.exists ?? 0;
     if (total === 0) return [];
@@ -330,7 +383,6 @@ export class ImapProvider implements MailProvider {
       const fromText = `${from?.name ?? ""} ${from?.address ?? ""}`.toLowerCase();
       if (subject.includes(needle) || fromText.includes(needle)) {
         matches.push(msg.uid);
-        if (matches.length >= maxResults) break;
       }
     }
     return matches;
@@ -371,7 +423,7 @@ export class ImapProvider implements MailProvider {
         const dl = await this.imap.download(uid, textPart.part, { uid: true });
         if (dl?.content) body = await readStreamToString(dl.content);
         bodyIsHtml = textPart.html;
-      } else if (!meta.bodyStructure?.childNodes) {
+      } else if (!meta.bodyStructure?.childNodes && /^(text\/|$)/.test(nodeMimeType(meta.bodyStructure))) {
         // Single-part message with no explicit part path.
         const dl = await this.imap.download(uid, "TEXT", { uid: true });
         if (dl?.content) body = await readStreamToString(dl.content);
@@ -388,9 +440,9 @@ export class ImapProvider implements MailProvider {
         auth: { authenticationResults: parseAuthResults(meta.headers) },
         subject: meta.envelope?.subject ?? "",
         snippet: body.slice(0, 100),
-        date: meta.envelope?.date?.toISOString() ?? "",
+        date: isoDate(meta.envelope?.date),
         labels: [],
-        hasAttachments: (meta.bodyStructure?.childNodes?.length ?? 0) > 0,
+        hasAttachments: extractImapAttachments(meta.bodyStructure).length > 0,
         body,
         bodyIsHtml: bodyIsHtml || undefined,
         attachments: extractImapAttachments(meta.bodyStructure),
@@ -453,11 +505,9 @@ export class ImapProvider implements MailProvider {
 
   async forwardMessage(messageId: string, to: string[], options?: ForwardOptions): Promise<string> {
     const original = await this.fetchMessage(messageId);
-    const fwdBody = options?.message
-      ? `${options.message}\n\n---------- Forwarded message ----------\n${original.body}`
-      : `---------- Forwarded message ----------\n${original.body}`;
+    const { body, html } = forwardBody(original, options?.message, options?.html);
     const subject = ensureForwardPrefix(original.subject);
-    return this.sendMessage(to, subject, fwdBody, { from: options?.from, html: options?.html, attachments: options?.attachments });
+    return this.sendMessage(to, subject, body, { from: options?.from, html, attachments: options?.attachments });
   }
 
   async createDraft(to: string[], subject: string, body: string, options?: DraftOptions): Promise<string> {
@@ -474,8 +524,8 @@ export class ImapProvider implements MailProvider {
     const draftsFolder = await this.findSpecialFolder("\\Drafts");
     const lock = await this.imap.getMailboxLock(draftsFolder);
     try {
-      await this.imap.append(draftsFolder, raw, ["\\Draft"]);
-      return `draft-${Date.now()}`;
+      const res = await this.imap.append(draftsFolder, raw, ["\\Draft"]);
+      return res && res.uid ? `${draftsFolder}:${res.uid}` : `draft-${Date.now()}`;
     } finally {
       lock.release();
     }
@@ -491,16 +541,46 @@ export class ImapProvider implements MailProvider {
       list.push(uid);
       byFolder.set(folder, list);
     }
-    for (const [folder, uids] of byFolder) {
-      const lock = await this.imap.getMailboxLock(folder);
-      try {
-        for (const uid of uids) {
-          await this.imap.messageMove(uid, trashFolder, { uid: true });
+    let moved = 0;
+    try {
+      for (const [folder, uids] of byFolder) {
+        const lock = await this.imap.getMailboxLock(folder);
+        try {
+          for (const uid of uids) {
+            await this.moveMessage(uid, trashFolder);
+            moved++;
+          }
+        } finally {
+          lock.release();
         }
-      } finally {
-        lock.release();
       }
+    } catch (err) {
+      throw new Error(`${(err as Error).message}. ${moved} of ${messageIds.length} messages had already been moved to ${trashFolder}.`);
     }
+  }
+
+  // Both helpers act on the currently locked mailbox. Without MOVE, imapflow's
+  // own fallback deletes the source even when the copy failed.
+  private async moveMessage(uid: number, destination: string): Promise<void> {
+    if (this.imap.capabilities?.has("MOVE") === false) {
+      if (!(await this.imap.messageCopy(uid, destination, { uid: true }))) {
+        throw new Error(`Server refused to copy message ${uid} to ${destination}; it was not removed`);
+      }
+      // messageDelete ignores a refused \Deleted flag, so set it here first.
+      if ((await this.imap.messageFlagsAdd(uid, ["\\Deleted"], { uid: true })) === false
+          || (await this.imap.messageDelete(uid, { uid: true })) === false) {
+        throw new Error(`Message ${uid} was copied to ${destination}, but the server refused to remove the original`);
+      }
+    } else if ((await this.imap.messageMove(uid, destination, { uid: true })) === false) {
+      throw new Error(`Server refused to move message ${uid} to ${destination}`);
+    }
+  }
+
+  private async changeFlags(uid: number, flags: string[], add: boolean): Promise<void> {
+    const ok = add
+      ? await this.imap.messageFlagsAdd(uid, flags, { uid: true })
+      : await this.imap.messageFlagsRemove(uid, flags, { uid: true });
+    if (ok === false) throw new Error(`Server refused to ${add ? "add" : "remove"} ${flags.join(", ")} on message ${uid}`);
   }
 
   async listLabels(): Promise<Label[]> {
@@ -525,8 +605,8 @@ export class ImapProvider implements MailProvider {
     const { addFlags, removeFlags } = resolveImapFlags(add, remove);
     const lock = await this.imap.getMailboxLock(folder);
     try {
-      if (addFlags.length) await this.imap.messageFlagsAdd(uid, addFlags, { uid: true });
-      if (removeFlags.length) await this.imap.messageFlagsRemove(uid, removeFlags, { uid: true });
+      if (addFlags.length) await this.changeFlags(uid, addFlags, true);
+      if (removeFlags.length) await this.changeFlags(uid, removeFlags, false);
     } finally {
       lock.release();
     }
@@ -548,9 +628,10 @@ export class ImapProvider implements MailProvider {
       // Accept either the IMAP part path (e.g. "2") or the attachment filename.
       // read_email renders both — users naturally reach for the filename, which
       // historically failed because findBodyNode only matched on part path.
-      const candidates = collectAttachmentNodes(meta.bodyStructure);
+      const root = withRootPart(meta.bodyStructure);
+      const candidates = collectAttachmentNodes(root);
       const node =
-        findBodyNode(meta.bodyStructure, attachmentId) ??
+        findBodyNode(root, attachmentId) ??
         candidates.find((n) => attachmentFilename(n) === attachmentId);
       if (!node) {
         const available = candidates
@@ -596,15 +677,16 @@ export class ImapProvider implements MailProvider {
       const messages = await this.imap.fetchAll(uids, {
         envelope: true, flags: true, bodyStructure: true, uid: true, headers: ["authentication-results"],
       }, { uid: true });
+      messages.sort((a, b) => b.uid - a.uid);
       const recent: EmailSummary[] = messages.map((msg: any) => ({
         id: `INBOX:${msg.uid}`,
         from: formatAddress(msg.envelope?.from?.[0]),
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
-        date: msg.envelope?.date?.toISOString() ?? "",
+        date: isoDate(msg.envelope?.date),
         labels: [],
-        hasAttachments: (msg.bodyStructure?.childNodes?.length ?? 0) > 0,
+        hasAttachments: extractImapAttachments(msg.bodyStructure).length > 0,
         auth: { authenticationResults: parseAuthResults(msg.headers) },
       }));
       return { total, unread, recent };
@@ -617,8 +699,7 @@ export class ImapProvider implements MailProvider {
     const { folder, uid } = parseImapMessageId(messageId);
     const lock = await this.imap.getMailboxLock(folder);
     try {
-      if (read) await this.imap.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
-      else await this.imap.messageFlagsRemove(uid, ["\\Seen"], { uid: true });
+      await this.changeFlags(uid, ["\\Seen"], read);
     } finally {
       lock.release();
     }
@@ -628,8 +709,7 @@ export class ImapProvider implements MailProvider {
     const { folder, uid } = parseImapMessageId(messageId);
     const lock = await this.imap.getMailboxLock(folder);
     try {
-      if (starred) await this.imap.messageFlagsAdd(uid, ["\\Flagged"], { uid: true });
-      else await this.imap.messageFlagsRemove(uid, ["\\Flagged"], { uid: true });
+      await this.changeFlags(uid, ["\\Flagged"], starred);
     } finally {
       lock.release();
     }
@@ -640,7 +720,7 @@ export class ImapProvider implements MailProvider {
     const archive = await this.findSpecialFolder("\\Archive");
     const lock = await this.imap.getMailboxLock(folder);
     try {
-      await this.imap.messageMove(uid, archive, { uid: true });
+      await this.moveMessage(uid, archive);
     } finally {
       lock.release();
     }
@@ -655,12 +735,13 @@ export class ImapProvider implements MailProvider {
       const messages = await this.imap.fetchAll(uids, {
         envelope: true, uid: true, internalDate: true,
       }, { uid: true });
+      messages.sort((a, b) => b.uid - a.uid);
       return messages.map((msg: any) => ({
         id: `${drafts}:${msg.uid}`,
         subject: msg.envelope?.subject ?? "",
         to: formatAddresses(msg.envelope?.to),
         snippet: "",
-        updatedAt: (msg.internalDate ?? msg.envelope?.date)?.toISOString?.() ?? "",
+        updatedAt: isoDate(msg.internalDate ?? msg.envelope?.date),
       }));
     } finally {
       lock.release();
@@ -672,8 +753,9 @@ export class ImapProvider implements MailProvider {
   async hasCorrespondedWith(address: string): Promise<boolean> {
     const lock = await this.imap.getMailboxLock("INBOX");
     try {
-      const uids = (await this.imap.search({ or: [{ from: address }, { to: address }] }, { uid: true })) || [];
-      const recent = uids.slice(-CORRESPONDENCE_MATCH_LIMIT);
+      const uids = await this.imap.search({ or: [{ from: address }, { to: address }] }, { uid: true });
+      if (uids === false) throw new Error("Server refused the search");
+      const recent = (uids ?? []).slice(-CORRESPONDENCE_MATCH_LIMIT);
       if (recent.length === 0) return false;
       const messages = await this.imap.fetchAll(recent, { envelope: true, uid: true }, { uid: true });
       const needle = address.toLowerCase();
@@ -689,7 +771,11 @@ export class ImapProvider implements MailProvider {
     try {
       const msg: any = await this.imap.fetchOne(uid, { envelope: true, uid: true }, { uid: true });
       if (!msg) throw new Error(`Draft ${draftId} not found`);
-      return [...formatAddresses(msg.envelope?.to), ...formatAddresses(msg.envelope?.cc), ...formatAddresses(msg.envelope?.bcc)];
+      const { to = [], cc = [], bcc = [] } = msg.envelope ?? {};
+      // The send guard refuses <, > or @ in a display name, even quoted.
+      return [...to, ...cc, ...bcc]
+        .map((a: any) => (a.address && /[<>@]/.test(a.name ?? "") ? a.address : formatAddress(a)))
+        .filter(Boolean);
     } finally {
       lock.release();
     }
@@ -731,23 +817,29 @@ export class ImapProvider implements MailProvider {
     const to = formatAddresses(envelope?.to);
     const cc = formatAddresses(envelope?.cc);
     const bcc = formatAddresses(envelope?.bcc);
-    const result = await this.smtp.sendMail({
+    // nodemailer sends raw as is, so Bcc has to come out of the headers here.
+    const { raw, messageId } = prepareDraftSource(rawSource, stripCRLF(this.email.split("@")[1] ?? "localhost"));
+    await this.smtp.sendMail({
       from: stripCRLF(this.email),
       to: stripCRLF(to.join(", ")),
       cc: cc.length ? stripCRLF(cc.join(", ")) : undefined,
       bcc: bcc.length ? stripCRLF(bcc.join(", ")) : undefined,
-      raw: rawSource,
+      raw,
     });
 
-    // Remove sent draft from Drafts folder
-    const cleanupLock = await this.imap.getMailboxLock(folder);
+    // The mail is out: a failure from here on must not invite a second send.
     try {
-      await this.imap.messageDelete(uid, { uid: true });
-    } finally {
-      cleanupLock.release();
+      const cleanupLock = await this.imap.getMailboxLock(folder);
+      try {
+        if ((await this.imap.messageDelete(uid, { uid: true })) === false) throw new Error("refused");
+      } finally {
+        cleanupLock.release();
+      }
+    } catch {
+      console.error(`sendDraft: ${draftId} was sent but could not be removed from Drafts`);
     }
 
-    return result.messageId ?? "";
+    return messageId;
   }
 
   async countUnreadByLabel(): Promise<UnreadCount[]> {
@@ -801,21 +893,31 @@ export class ImapProvider implements MailProvider {
       // Same UID/seq mismatch as searchByText: search() returns seq nums by
       // default, fetchAll then treats them as UIDs. Pass { uid: true } at
       // both call sites so the pipeline is UID-based end to end.
-      const uids = (await this.imap.search({ since: date }, { uid: true })) || [];
-      const limited = uids.slice(-maxResults).reverse();
+      // SINCE compares calendar dates in the server's timezone, so search a day
+      // wider and hold each message to the timestamp.
+      const found = await this.imap.search({ since: new Date(date.getTime() - 24 * 60 * 60 * 1000) }, { uid: true });
+      if (found === false) throw new Error("Server refused the search");
+      const candidates = [...(found ?? [])].sort((a, b) => b - a);
+      const matched: number[] = [];
+      for (let i = 0; i < candidates.length && matched.length < maxResults; i += SINCE_BATCH_SIZE) {
+        const dated = await this.imap.fetchAll(candidates.slice(i, i + SINCE_BATCH_SIZE), { uid: true, internalDate: true }, { uid: true });
+        matched.push(...dated.filter((m: any) => !(m.internalDate < date)).map((m: any) => m.uid).sort((a, b) => b - a));
+      }
+      const limited = matched.slice(0, maxResults);
       if (limited.length === 0) return [];
       const messages = await this.imap.fetchAll(limited, {
         envelope: true, flags: true, bodyStructure: true, uid: true, headers: ["authentication-results"],
       }, { uid: true });
+      messages.sort((a, b) => b.uid - a.uid);
       return messages.map((msg: any) => ({
         id: `${folder}:${msg.uid}`,
         from: formatAddress(msg.envelope?.from?.[0]),
         to: formatAddresses(msg.envelope?.to),
         subject: msg.envelope?.subject ?? "",
         snippet: "",
-        date: msg.envelope?.date?.toISOString() ?? "",
+        date: isoDate(msg.envelope?.date),
         labels: [],
-        hasAttachments: (msg.bodyStructure?.childNodes?.length ?? 0) > 0,
+        hasAttachments: extractImapAttachments(msg.bodyStructure).length > 0,
         auth: { authenticationResults: parseAuthResults(msg.headers) },
       }));
     } finally {
@@ -834,7 +936,7 @@ function toNodemailerAttachments(atts: Attachment[] | undefined) {
 }
 
 function extractImapAttachments(bodyStructure: any): AttachmentInfo[] {
-  return collectAttachmentNodes(bodyStructure).map((node) => ({
+  return collectAttachmentNodes(withRootPart(bodyStructure)).map((node) => ({
     id: node.part ?? "",
     filename: attachmentFilename(node) ?? "",
     mimeType: nodeMimeType(node) || "application/octet-stream",
