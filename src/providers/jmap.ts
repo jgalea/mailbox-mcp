@@ -2,7 +2,8 @@
 import { createHash } from "node:crypto";
 import { stripCRLF, validateNoSSRF } from "../security/validation.js";
 import { forwardBody } from "./forward.js";
-import { ensureReplyPrefix, ensureForwardPrefix, extractAddress, formatAddress, replyAddressList, replyAllRecipients } from "./headers.js";
+import { ensureReplyPrefix, ensureForwardPrefix, extractAddress, formatAddress, replyAddressList, replyAllRecipients, withoutAddressInName } from "./headers.js";
+import { changedBefore, withChanged } from "./partial.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
@@ -596,11 +597,11 @@ export class JmapProvider implements MailProvider {
 
   async createDraft(to: string[], subject: string, body: string, options?: DraftOptions): Promise<string> {
     const session = await this.ensureSession();
-    let from: JmapAddress = { email: this.email };
-    if (options?.from) {
-      const { name, email } = await this.resolveIdentity(options.from);
-      from = name ? { name, email } : { email };
-    }
+    // The address send would use, so the draft can be sent. Without an identity it can still be saved.
+    const sender = options?.from
+      ? await this.resolveIdentity(options.from)
+      : await this.resolveIdentity().catch(() => ({ name: undefined, email: this.email }));
+    const from: JmapAddress = sender.name ? { name: sender.name, email: sender.email } : { email: sender.email };
     const draftsMailbox = await this.findMailboxByRole("drafts");
     const headers = options?.inReplyTo ? threadHeaders(await this.fetchEmail(options.inReplyTo)) : {};
     const email = await this.buildEmail(from, to, subject, body, options, draftsMailbox.id);
@@ -614,11 +615,19 @@ export class JmapProvider implements MailProvider {
 
   private async updateEmails(messageIds: string[], patch: Record<string, any>): Promise<void> {
     const session = await this.ensureSession();
+    const changed: string[] = [];
     for (const part of chunk(messageIds, session.maxObjectsInSet)) {
       const update = Object.fromEntries(part.map((id) => [id, { ...patch }]));
-      await this.apiCall([
-        ["Email/set", { accountId: session.accountId, update }, "0"],
-      ]);
+      try {
+        const responses = await this.request([
+          ["Email/set", { accountId: session.accountId, update }, "0"],
+        ]);
+        const failure = responses.map(methodFailure).find(Boolean);
+        changed.push(...(failure ? Object.keys(responses.find((r: any) => r[0] === "Email/set")?.[1]?.updated ?? {}) : part));
+        if (failure) throw new Error(failure);
+      } catch (err) {
+        throw withChanged(err, changed);
+      }
     }
   }
 
@@ -678,16 +687,29 @@ export class JmapProvider implements MailProvider {
     await this.batchModifyLabels([messageId], add, remove);
   }
 
-  async batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<void> {
+  async batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<{ archived: string[] }> {
     const patch = await this.labelPatch(add, remove);
     const stranded = await this.leftWithoutMailbox(messageIds, patch);
-    if (stranded.size === 0) return this.updateEmails(messageIds, patch);
-    const archive = (await this.listMailboxes()).find((m: any) => m.role === "archive");
-    if (!archive) {
-      throw new Error(`${stranded.size} of ${messageIds.length} messages are in no other mailbox and this account has no archive mailbox. No changes were made.`);
+    if (stranded.size === 0) {
+      await this.updateEmails(messageIds, patch);
+      return { archived: [] };
     }
-    await this.updateEmails([...stranded], { ...patch, [`mailboxIds/${archive.id}`]: true });
-    await this.updateEmails(messageIds.filter((id) => !stranded.has(id)), patch);
+    const archive = (await this.listMailboxes()).find((m: any) => m.role === "archive");
+    if (!archive || `mailboxIds/${archive.id}` in patch) {
+      const why = archive ? "and cannot be taken out of the archive as well" : "and this account has no archive mailbox";
+      throw new Error(`${stranded.size} of ${messageIds.length} messages are in no other mailbox ${why}. No changes were made.`);
+    }
+    const archived: string[] = [];
+    try {
+      await this.updateEmails([...stranded], { ...patch, [`mailboxIds/${archive.id}`]: true });
+      archived.push(...stranded);
+      await this.updateEmails(messageIds.filter((id) => !stranded.has(id)), patch);
+    } catch (err) {
+      const { changed } = changedBefore(err);
+      if (archived.length === 0) throw withChanged(err, changed, changed);
+      throw withChanged(err, [...archived, ...changed], archived);
+    }
+    return { archived };
   }
 
   // Every message must stay in at least one mailbox, so one losing its last
@@ -790,7 +812,7 @@ export class JmapProvider implements MailProvider {
     const list = responses.find((r: any) => r[0] === "Email/get")?.[1]?.list ?? [];
     if (list.length === 0) throw new Error(`Draft ${draftId} not found`);
     const e = list[0];
-    return [...formatJmapAddresses(e.to), ...formatJmapAddresses(e.cc), ...formatJmapAddresses(e.bcc)];
+    return [...formatJmapAddresses(e.to), ...formatJmapAddresses(e.cc), ...formatJmapAddresses(e.bcc)].map(withoutAddressInName);
   }
 
   // Email blobs are immutable, so the blobId changes with any edit to the draft.

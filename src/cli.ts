@@ -7,6 +7,7 @@ import { redactTokens, ResponseFence, stripInvisibleChars } from "./security/san
 import { recordSend } from "./sendlog.js";
 import { applyLabelChange, UNLOGGED } from "./label-ops.js";
 import { extractAddress } from "./providers/headers.js";
+import { PartialSendError } from "./providers/partial.js";
 import { allRecipients, claimPending, isExpired, listInterrupted, listPending, readInterrupted, readPendingWithDigest, removeInterrupted, removePending, restorePending, type PendingSend } from "./pending.js";
 import type { Attachment, MailProvider } from "./providers/interface.js";
 
@@ -338,8 +339,13 @@ async function approve(id: string, spec: PendingSend, digest: string, deps: CliD
         return 1;
       }
       let messageId: string;
+      let refused = "";
       try {
-        messageId = await dispatch(spec, provider, attachments);
+        messageId = await dispatch(spec, provider, attachments).catch((err) => {
+          if (!(err instanceof PartialSendError)) throw err;
+          refused = err.message;
+          return err.messageId;
+        });
       } catch (err) {
         if (outcomeUnknown(err)) {
           print(`Send interrupted: ${failure(err)}. The connection dropped, so the message may already have been sent. Check the Sent folder, then run \`mailbox-mcp reject ${id}\` to clear the entry.`);
@@ -350,6 +356,7 @@ async function approve(id: string, spec: PendingSend, digest: string, deps: CliD
         return 1;
       }
       print(`Sent. Message ID: ${messageId}`);
+      if (refused) print(display(refused));
       if (!recordSend(spec.account, spec.tool, recipients)) {
         print("The message went out, but it could not be written to the send log, so it does not count towards the daily limit.");
       }

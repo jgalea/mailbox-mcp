@@ -483,6 +483,11 @@ describe("GmailProvider against a mailbox mock", () => {
       ] });
       expect(msg.body).toBe("Outer");
     });
+    it("does the same when the attached message has no filename, unless it is all there is", async () => {
+      const attached = { mimeType: "message/rfc822", filename: "", body: {}, parts: [text("Inner")] };
+      expect((await read({ mimeType: "multipart/mixed", parts: [text("Outer"), attached] })).body).toBe("Outer");
+      expect((await read({ mimeType: "multipart/mixed", parts: [attached] })).body).toBe("Inner");
+    });
     it("escapes a plain footer joined onto an HTML body", async () => {
       const msg = await read({ mimeType: "multipart/mixed", parts: [html("<p>Hi</p>"), text("a <b> footer")] });
       expect(msg.bodyIsHtml).toBe(true);

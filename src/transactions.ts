@@ -25,6 +25,8 @@ export interface TransactionRecord {
   add_labels: string[];
   remove_labels: string[];
   message_ids: string[];
+  /** The part of message_ids the change moved to the archive, since it left them in no other mailbox. */
+  archived_ids?: string[];
   reversed_at?: string;
   reversed_by?: string;
 }

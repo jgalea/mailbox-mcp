@@ -6,6 +6,7 @@ import { hiddenCharacterCount, runCli, type Terminal } from "../src/cli.js";
 import { AccountManager, type AccountConfig } from "../src/accounts.js";
 import { claimPending, pendingDir, queueSend, readPending, readPendingWithDigest, type PendingSend } from "../src/pending.js";
 import { GmailProvider } from "../src/providers/gmail.js";
+import { PartialSendError } from "../src/providers/partial.js";
 import { recordSend } from "../src/sendlog.js";
 import type { MailProvider } from "../src/providers/interface.js";
 
@@ -85,6 +86,15 @@ describe("mailbox-mcp approve", () => {
     expect(sent()).toBe(0);
     expect(readPending(spec.id)).toBeDefined();
     expect(existsSync(join(dir, "sends.jsonl"))).toBe(false);
+  });
+
+  it("treats a send some recipients were refused on as sent, and names them", async () => {
+    vi.mocked(provider.sendMessage).mockRejectedValue(new PartialSendError("sent-1", ["c@example.net"]));
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(0);
+    expect(printed()).toContain("Sent. Message ID: sent-1");
+    expect(printed()).toMatch(/refused these recipients.*c@example\.net/);
+    expect(readdirSync(pendingDir())).toEqual([]);
   });
 
   it("prints the whole message, sends exactly that on yes, records it and removes the file", async () => {

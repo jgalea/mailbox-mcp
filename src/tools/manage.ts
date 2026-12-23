@@ -181,7 +181,10 @@ registerTool(
       return { content: [{ type: "text", text: `Cannot undo op ${tx.id}: trash can only be undone on Gmail. The ${tx.message_ids.length} messages are in the Trash folder of "${tx.account}"; move them back with a mail client.` }], isError: true };
     }
     // Inverse: swap add and remove. bulk_trash recorded add=["TRASH"]; undo removes TRASH.
-    await provider.batchModifyLabels(tx.message_ids, tx.remove_labels, tx.add_labels);
+    const archived = new Set(tx.archived_ids);
+    const others = tx.message_ids.filter((id) => !archived.has(id));
+    if (others.length) await provider.batchModifyLabels(others, tx.remove_labels, tx.add_labels);
+    if (archived.size) await provider.batchModifyLabels([...archived], tx.remove_labels, [...tx.add_labels, "archive"]);
     markReversed(tx.id, "undo_bulk_op");
     const inverse = [tx.add_labels.length ? `removed [${tx.add_labels.join(", ")}]` : null, tx.remove_labels.length ? `added [${tx.remove_labels.join(", ")}]` : null].filter(Boolean).join(" and ");
     return { content: [{ type: "text", text: `Reversed op ${tx.id}: ${tx.message_ids.length} messages — ${inverse}.` }] };

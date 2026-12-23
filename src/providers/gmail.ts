@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { buildRawMimeMessage } from "./mime.js";
-import { ensureReplyPrefix, ensureForwardPrefix, splitAddressList, extractAddress, replyAllRecipients, replyAddressList } from "./headers.js";
+import { ensureReplyPrefix, ensureForwardPrefix, splitAddressList, extractAddress, replyAllRecipients, replyAddressList, withoutAddressInName } from "./headers.js";
 import { forwardBody, textToHtml } from "./forward.js";
 
 // Lightweight types matching the gmail_v1 shapes we use, to avoid importing
@@ -57,7 +57,12 @@ function decodeBody(payload: GmailMessagePart, root = true): DecodedBody {
   if (payload.body?.data && (root || isText)) {
     return { text: Buffer.from(payload.body.data, "base64url").toString("utf-8"), html: type.startsWith("text/html") };
   }
-  const found = (payload.parts ?? []).map((p) => decodeBody(p, false)).filter((d) => d.text.trim());
+  const read = (parts: GmailMessagePart[]) => parts.map((p) => decodeBody(p, false)).filter((d) => d.text.trim());
+  const isMessage = (p: GmailMessagePart) => /^message\//i.test(p.mimeType ?? "");
+  const parts = payload.parts ?? [];
+  // An attached message is not part of the body, unless there is nothing else to show.
+  let found = read(parts.filter((p) => !isMessage(p)));
+  if (found.length === 0) found = read(parts.filter(isMessage));
   if (found.length === 0) return { text: "", html: false };
   if (type === "multipart/alternative") return found.find((d) => !d.html) ?? found[0];
   const html = found.some((d) => d.html);
@@ -569,7 +574,7 @@ export class GmailProvider implements MailProvider {
   async getDraftRecipients(draftId: string): Promise<string[]> {
     const full = await this.gmail.users.drafts.get({ userId: "me", id: draftId, format: "metadata" });
     const headers = full.data.message?.payload?.headers ?? [];
-    return ["To", "Cc", "Bcc"].flatMap((h) => splitAddressList(getHeader(headers, h)));
+    return ["To", "Cc", "Bcc"].flatMap((h) => splitAddressList(getHeader(headers, h))).map(withoutAddressInName);
   }
 
   // drafts.update replaces the underlying message, so its id, headers and

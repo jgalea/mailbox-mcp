@@ -48,6 +48,8 @@ export function strictAddress(raw: string): string | null {
     address = match[1].trim();
     const display = part.slice(0, match.index) + part.slice(match.index! + match[0].length);
     if (/[<>]/.test(display)) return null;
+    // An open quote or comment would swallow the recipients after it.
+    if (/["()]/.test(display.replace(/"(?:[^"\\]|\\.)*"/g, "").replace(/\([^()]*\)/g, ""))) return null;
     // Some clients name a contact after its own address, which reads one way only.
     const name = display.trim().replace(/^(["'])(.*)\1$/, "$2");
     if (name.includes("@") && name.toLowerCase() !== address.toLowerCase()) return null;
@@ -101,8 +103,16 @@ export function formatAddress(name: string | undefined, address: string): string
 
 const hasAddress = (a: string) => extractAddress(a).includes("@");
 
+// strictAddress refuses a name that holds another address, as in
+// "ann@example.com via Docs" <noreply@example.net>. When the name is one complete
+// quoted string the address is certain, so the reply goes to it without the name.
+export function withoutAddressInName(raw: string): string {
+  const match = /^\s*"(?:[^"\\<>]|\\[^<>])*"\s*<([^<>\s]+)>\s*$/.exec(raw);
+  return match && strictAddress(raw) === null && strictAddress(match[1]) ? match[1] : raw;
+}
+
 export function replyAddressList(replyAddress: string): string[] {
-  const addresses = splitAddressList(replyAddress).filter(hasAddress);
+  const addresses = splitAddressList(replyAddress).filter(hasAddress).map(withoutAddressInName);
   if (addresses.length === 0) throw new Error("Cannot reply: the message has no usable Reply-To or From address.");
   return addresses;
 }
@@ -116,7 +126,7 @@ export function replyAllRecipients(replyAddress: string, to: string[], cc: strin
     if (!hasAddress(a) || own.has(key) || seen.has(key)) return false;
     seen.add(key);
     return true;
-  });
+  }).map(withoutAddressInName);
   const primary = keep([...replyTo, ...to]);
   return { to: primary.length ? primary : replyTo, cc: keep(cc) };
 }

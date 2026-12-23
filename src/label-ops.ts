@@ -1,4 +1,5 @@
 import type { MailProvider } from "./providers/interface.js";
+import { changedBefore } from "./providers/partial.js";
 import { recordTransaction, type TransactionRecord } from "./transactions.js";
 
 const CHUNK = 1000;
@@ -9,31 +10,35 @@ export const UNLOGGED = "Undo is unavailable: the change could not be written to
 // A missing id means the change happened but could not be logged.
 export async function applyInChunks(
   ids: string[],
-  change: Omit<TransactionRecord, "id" | "ts" | "message_ids">,
-  apply: (chunk: string[]) => Promise<void>,
+  change: Omit<TransactionRecord, "id" | "ts" | "message_ids" | "archived_ids">,
+  apply: (chunk: string[]) => Promise<{ archived: string[] } | void>,
   undoable = true,
 ): Promise<{ id?: string }> {
-  let done = 0;
+  const changed: string[] = [];
+  const archived: string[] = [];
   const record = (): { id?: string } => {
     try {
-      return { id: recordTransaction({ ...change, message_ids: ids.slice(0, done) }).id };
+      return { id: recordTransaction({ ...change, message_ids: changed, archived_ids: archived.length ? archived : undefined }).id };
     } catch {
       return {};
     }
   };
-  do {
-    const chunk = ids.slice(done, done + CHUNK);
+  for (let start = 0; start === 0 || start < ids.length; start += CHUNK) {
+    const chunk = ids.slice(start, start + CHUNK);
     try {
-      await apply(chunk);
+      archived.push(...((await apply(chunk))?.archived ?? []));
+      changed.push(...chunk);
     } catch (err) {
-      if (done === 0 || !(err instanceof Error)) throw err;
+      const partial = changedBefore(err);
+      changed.push(...partial.changed);
+      archived.push(...partial.archived);
+      if (changed.length === 0 || !(err instanceof Error)) throw err;
       const { id } = record();
       const log = !id ? UNLOGGED : undoable ? `Undo those with undo_bulk_op id=${id}` : `Logged as op id=${id}`;
-      err.message = `Stopped partway: at least ${done} of ${ids.length} messages were changed. ${log}. Cause: ${err.message}`;
+      err.message = `Stopped partway: at least ${changed.length} of ${ids.length} messages were changed. ${log}. Cause: ${err.message}`;
       throw err;
     }
-    done += chunk.length;
-  } while (done < ids.length);
+  }
   return record();
 }
 

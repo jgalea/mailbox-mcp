@@ -5,6 +5,7 @@ import {
   splitAddressList,
   replyAllRecipients,
   strictAddress,
+  withoutAddressInName,
 } from "../../src/providers/headers.js";
 
 describe("ensureReplyPrefix", () => {
@@ -116,5 +117,31 @@ describe("strictAddress display names containing @", () => {
     '"<a@example.com>" <a@example.com>',
   ])("still refuses %s", (raw) => {
     expect(strictAddress(raw)).toBeNull();
+  });
+
+  it.each(['(( <a@example.com>', '"open <a@example.com>', 'Ann" <a@example.com>', "Ann (work <a@example.com>"])("refuses the unbalanced name in %s, which would swallow the next recipient", (raw) => {
+    expect(strictAddress(raw)).toBeNull();
+  });
+
+  it.each(["Ann (work) <a@example.com>", '"Ann (work" <a@example.com>', '"Ann \\"A\\" B" <a@example.com>'])("accepts %s", (raw) => {
+    expect(strictAddress(raw)).toBe("a@example.com");
+  });
+});
+
+describe("withoutAddressInName", () => {
+  it("keeps only the address when a quoted name holds another one", () => {
+    expect(withoutAddressInName('"ann@example.com via Docs" <noreply@example.net>')).toBe("noreply@example.net");
+    expect(replyAllRecipients('"ann@example.com via Docs" <noreply@example.net>', ["me@example.com"], ['"bob@example.org (list)" <list@example.net>'], ["me@example.com"]))
+      .toEqual({ to: ["noreply@example.net"], cc: ["list@example.net"] });
+  });
+
+  it.each([
+    "Ann <a@example.com>",
+    "ann@example.com via Docs <noreply@example.net>",
+    '"a@example.com" <b@example.net> <c@example.org>',
+    '"a@example.com" x@example.org <b@example.net>',
+    '"<a@example.com>" <b@example.net>',
+  ])("leaves %s as it is", (raw) => {
+    expect(withoutAddressInName(raw)).toBe(raw);
   });
 });

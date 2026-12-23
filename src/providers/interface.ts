@@ -144,7 +144,8 @@ export interface MailProvider {
   createLabel(name: string): Promise<Label>;
   deleteLabel(labelId: string): Promise<void>;
   modifyLabels(messageId: string, add: string[], remove: string[]): Promise<void>;
-  batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<void>;
+  /** `archived` lists messages that went to the archive because the change left them in no other mailbox. */
+  batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<{ archived: string[] } | void>;
 
   downloadAttachment(messageId: string, attachmentId: string): Promise<{ filename: string; data: Buffer; mimeType: string }>;
   inboxSummary(): Promise<{ total: number; unread: number; recent: EmailSummary[] }>;

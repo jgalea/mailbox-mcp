@@ -8,6 +8,7 @@ import { recordSend } from "../sendlog.js";
 import { queueSend, type PendingAttachment, type PendingReason, type PendingSend } from "../pending.js";
 import { ensureForwardPrefix, ensureReplyPrefix } from "../providers/headers.js";
 import { forwardBody } from "../providers/forward.js";
+import { PartialSendError } from "../providers/partial.js";
 import type { Attachment, EmailMessage, MailProvider } from "../providers/interface.js";
 
 const sendCounts = new Map<string, { count: number; resetAt: number }>();
@@ -100,10 +101,15 @@ export async function deliver(ctx: ToolContext, out: { account: string; tool: st
   const slot = reserveDailySlot(out.account, lookupAccount(ctx, out.account));
   if (typeof slot === "string") return refuse(slot);
   try {
-    const id = await send();
+    let refused = "";
+    const id = await send().catch((err) => {
+      if (!(err instanceof PartialSendError)) throw err;
+      refused = `\n\n${err.message}`;
+      return err.messageId;
+    });
     const logged = recordSend(out.account, out.tool, out.recipients);
     const warning = logged ? "" : "\n\nThe message went out, do not send it again. Only writing it to the local send log failed; it still counts towards the daily limit until this server restarts.";
-    return { content: [{ type: "text", text: `${out.done}. Message ID: ${id}${out.note ?? ""}${warning}` }] };
+    return { content: [{ type: "text", text: `${out.done}. Message ID: ${id}${refused}${out.note ?? ""}${warning}` }] };
   } finally {
     slot();
   }

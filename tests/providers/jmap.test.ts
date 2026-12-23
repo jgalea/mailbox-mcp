@@ -276,6 +276,7 @@ describe("JmapProvider", () => {
   it("createDraft creates email in drafts mailbox", async () => {
     mockFetch
       .mockResolvedValueOnce(mockSessionResponse())
+      .mockResolvedValueOnce(mockIdentityResponse())
       .mockResolvedValueOnce(mockApiResponse([
         ["Mailbox/query", { ids: ["mbox-drafts"] }, "0"],
         ["Mailbox/get", { list: [{ id: "mbox-drafts", name: "Drafts", role: "drafts" }] }, "1"],
@@ -325,6 +326,7 @@ describe("JmapProvider", () => {
   it("createDraft uploads attachments and references blobIds", async () => {
     mockFetch
       .mockResolvedValueOnce(mockSessionResponse())
+      .mockResolvedValueOnce(mockIdentityResponse())
       // Drafts mailbox lookup
       .mockResolvedValueOnce(mockApiResponse([
         ["Mailbox/query", { ids: ["mbox-drafts"] }, "0"],
@@ -342,7 +344,7 @@ describe("JmapProvider", () => {
     });
     expect(id).toBe("d-att");
 
-    const apiCall = JSON.parse(mockFetch.mock.calls[3][1].body);
+    const apiCall = JSON.parse(mockFetch.mock.calls[4][1].body);
     const created = apiCall.methodCalls[0][1].create.draft0;
     expect(created.attachments).toHaveLength(1);
     expect(created.attachments[0].blobId).toBe("B2");

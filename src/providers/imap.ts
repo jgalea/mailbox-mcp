@@ -5,6 +5,7 @@ import { stripCRLF } from "../security/validation.js";
 import { buildRawMimeMessage } from "./mime.js";
 import { forwardBody } from "./forward.js";
 import { ensureReplyPrefix, ensureForwardPrefix, formatAddress, replyAddressList, replyAllRecipients } from "./headers.js";
+import { changedBefore, PartialSendError, withChanged } from "./partial.js";
 import type {
   MailProvider, ProviderCapabilities, EmailSummary, EmailMessage,
   EmailThread, Label, SendOptions, ReplyOptions, ForwardOptions,
@@ -32,6 +33,13 @@ function isoDate(value: unknown): string {
 interface ImapMessageId {
   folder: string;
   uid: number;
+}
+
+// nodemailer only fails when every recipient was refused.
+function sentId(result: any, messageId: string): string {
+  const refused = (result?.rejected ?? []).map((r: any) => (typeof r === "string" ? r : r.address));
+  if (refused.length) throw new PartialSendError(messageId, refused);
+  return messageId;
 }
 
 function parseImapMessageId(raw: string): ImapMessageId {
@@ -480,7 +488,7 @@ export class ImapProvider implements MailProvider {
       [options?.html ? "html" : "text"]: body,
       attachments: toNodemailerAttachments(options?.attachments),
     });
-    return result.messageId ?? "";
+    return sentId(result, result.messageId ?? "");
   }
 
   async replyToMessage(messageId: string, body: string, options?: ReplyOptions): Promise<string> {
@@ -536,21 +544,21 @@ export class ImapProvider implements MailProvider {
       list.push(uid);
       byFolder.set(folder, list);
     }
-    let moved = 0;
+    const moved: string[] = [];
     try {
       for (const [folder, uids] of byFolder) {
         const lock = await this.imap.getMailboxLock(folder);
         try {
           for (const uid of uids) {
             await this.moveMessage(uid, trashFolder);
-            moved++;
+            moved.push(`${folder}:${uid}`);
           }
         } finally {
           lock.release();
         }
       }
     } catch (err) {
-      throw new Error(`${(err as Error).message}. ${moved} of ${messageIds.length} messages had already been moved to ${trashFolder}.`);
+      throw withChanged(new Error(`${(err as Error).message}. ${moved.length} of ${messageIds.length} messages had already been moved to ${trashFolder}.`), moved);
     }
   }
 
@@ -572,6 +580,10 @@ export class ImapProvider implements MailProvider {
   }
 
   private async changeFlags(uid: number, flags: string[], add: boolean): Promise<void> {
+    // imapflow leaves out flags the mailbox cannot store and still returns true.
+    const storable: Set<string> | undefined = (this.imap as any).mailbox?.permanentFlags;
+    const unstorable = add && storable && !storable.has("\\*") ? flags.filter((f) => !storable.has(f)) : [];
+    if (unstorable.length) throw new Error(`This mailbox cannot store ${unstorable.join(", ")}`);
     const ok = add
       ? await this.imap.messageFlagsAdd(uid, flags, { uid: true })
       : await this.imap.messageFlagsRemove(uid, flags, { uid: true });
@@ -599,17 +611,27 @@ export class ImapProvider implements MailProvider {
     const { folder, uid } = parseImapMessageId(messageId);
     const { addFlags, removeFlags } = resolveImapFlags(add, remove);
     const lock = await this.imap.getMailboxLock(folder);
+    let added = false;
     try {
       if (addFlags.length) await this.changeFlags(uid, addFlags, true);
+      added = addFlags.length > 0;
       if (removeFlags.length) await this.changeFlags(uid, removeFlags, false);
+    } catch (err) {
+      throw withChanged(err, added ? [messageId] : []);
     } finally {
       lock.release();
     }
   }
 
   async batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<void> {
+    const changed: string[] = [];
     for (const id of messageIds) {
-      await this.modifyLabels(id, add, remove);
+      try {
+        await this.modifyLabels(id, add, remove);
+      } catch (err) {
+        throw withChanged(err, [...changed, ...changedBefore(err).changed]);
+      }
+      changed.push(id);
     }
   }
 
@@ -814,7 +836,7 @@ export class ImapProvider implements MailProvider {
     const bcc = formatAddresses(envelope?.bcc);
     // nodemailer sends raw as is, so Bcc has to come out of the headers here.
     const { raw, messageId } = prepareDraftSource(rawSource, stripCRLF(this.email.split("@")[1] ?? "localhost"));
-    await this.smtp.sendMail({
+    const result = await this.smtp.sendMail({
       from: stripCRLF(this.email),
       to: stripCRLF(to.join(", ")),
       cc: cc.length ? stripCRLF(cc.join(", ")) : undefined,
@@ -834,7 +856,7 @@ export class ImapProvider implements MailProvider {
       console.error(`sendDraft: ${draftId} was sent but could not be removed from Drafts`);
     }
 
-    return messageId;
+    return sentId(result, messageId);
   }
 
   async countUnreadByLabel(): Promise<UnreadCount[]> {
