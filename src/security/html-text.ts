@@ -97,12 +97,13 @@ function hexColor(digits: string): Paint | undefined {
 function hueColor(kind: string, parts: string[]): Paint | null | undefined {
   const [hue, ...rest] = parts;
   const turn = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(deg|grad|rad|turn)?$/.exec(hue === "none" ? "0" : hue ?? "");
-  const h = Math.max(-1e6, Math.min(1e6, Number(turn?.[1]))) * { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }[turn?.[2] ?? "deg"]!;
+  const h = Number(turn?.[1]) * { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }[turn?.[2] ?? "deg"]!;
   const [x, y, a = 1] = rest.map((p, i) => {
     const n = p === "none" ? 0 : /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%?$/.test(p) ? parseFloat(p) : NaN;
     return Math.min(1, Math.max(0, i === 2 && !p.endsWith("%") ? n : n / 100));
   });
   if (rest.length < 2 || rest.length > 3 || [h, x, y, a].some(Number.isNaN)) return hue === "from" ? null : undefined;
+  if (!Number.isFinite(h)) return null;
   const [s, l] = kind === "hsl" ? [x, y] : [1, 0.5];
   const channel = (n: number) => {
     const k = (((n + h / 30) % 12) + 12) % 12;
@@ -574,7 +575,7 @@ function doubtfulCase(declared: Declared): Declared {
   const fill = declared.textFill?.value;
   if (color && color !== "inherit") doubt.doubtfulColors = { value: [color], rank: 0 };
   if (fill && fill !== "inherit") doubt.doubtfulFills = { value: [fill], rank: 0 };
-  if (color === null || fill === null || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
+  if (color === null || fill === null || fill === "inherit" || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
   return doubt;
 }
 
