@@ -29,7 +29,7 @@ function canonicalChar(ch: string): string {
   return upper.length === 1 ? upper : "�";
 }
 
-const FENCE_LIKE = /\[\s*\/?\s*UNTRUSTED/g;
+const FENCE_LIKE = /\[\s*(?:\/\s*)?UNTRUSTED/g;
 
 // Replace the opening bracket of anything that looks like a fence marker with
 // U+27E6, so content can never open or close a fence. Matching runs on a
@@ -117,7 +117,7 @@ const FENCE_MARKER = /(?:\[UNTRUSTED_[A-Z_]+?(?:_[0-9a-f]{6,})?\]\n?|\n?\[\/UNTR
 export function stripFencing(text: string): string {
   return text
     .replace(FENCE_MARKER, "")
-    .replace(/⟦(\s*\/?\s*UNTRUSTED)/gi, "[$1");
+    .replace(/⟦(\s*(?:\/\s*)?UNTRUSTED)/gi, "[$1");
 }
 
 export function redactTokens(message: string): string {

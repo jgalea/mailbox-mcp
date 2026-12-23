@@ -84,6 +84,16 @@ describe("fence escape", () => {
     expect(f.invisibleChars).toBe(1);
   });
 
+  it("scans a bracket followed by a long run of spaces in linear time", () => {
+    const input = "[" + " ".repeat(80_000) + "x";
+    const start = performance.now();
+    escapeFenceTags(input);
+    stripFencing("⟦" + input.slice(1));
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(escapeFenceTags("[ / UNTRUSTED_X]")).toBe("⟦ / UNTRUSTED_X]");
+    expect(stripFencing("⟦ / UNTRUSTED_X]")).toBe("[ / UNTRUSTED_X]");
+  });
+
   it("leaves ordinary text and ordinary brackets alone", () => {
     const text = "Agenda [draft] for [UNRELATED] review; untrusted sources listed";
     expect(escapeFenceTags(text)).toBe(text);
