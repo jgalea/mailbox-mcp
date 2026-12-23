@@ -94,9 +94,15 @@ function hexColor(digits: string): Paint | undefined {
   return [r, g, b, a / 255];
 }
 
-function hueColor(kind: string, parts: string[]): Paint | null {
-  const [h, x, y, a = 1] = parts.map((p, i) => (p === "none" ? 0 : /^[-+.\d]+(?:%|deg)?$/.test(p) ? parseFloat(p) / (i === 3 && !p.endsWith("%") ? 1 : i ? 100 : 1) : NaN));
-  if (parts.length < 3 || parts.length > 4 || [h, x, y, a].some(Number.isNaN)) return null;
+function hueColor(kind: string, parts: string[]): Paint | undefined {
+  const [hue, ...rest] = parts;
+  const turn = /^([-+]?[\d.]+)(deg|grad|rad|turn)?$/.exec(hue === "none" ? "0" : hue ?? "");
+  const h = Number(turn?.[1]) * { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }[turn?.[2] ?? "deg"]!;
+  const [x, y, a = 1] = rest.map((p, i) => {
+    const n = p === "none" ? 0 : /^[-+]?[\d.]+%?$/.test(p) ? parseFloat(p) : NaN;
+    return Math.min(1, Math.max(0, i === 2 && !p.endsWith("%") ? n : n / 100));
+  });
+  if (rest.length < 2 || rest.length > 3 || [h, x, y, a].some(Number.isNaN)) return undefined;
   const [s, l] = kind === "hsl" ? [x, y] : [1, 0.5];
   const channel = (n: number) => {
     const k = (((n + h / 30) % 12) + 12) % 12;
@@ -212,9 +218,8 @@ function unescapeCss(text: string): string {
 
 type Length = { n: number; unit: string };
 
-// Mail is judged on one screen: a desktop, in light colours.
-const SCREEN_WIDTH = 1000;
-const SCREEN_HEIGHT = 800;
+// Mail is judged on a desktop screen in these sizes, in light colours.
+const SCREEN = { width: [801, 2560], height: [500, 1600] };
 const PX_PER_UNIT: Record<string, number> = { "": 1, px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 37.8, mm: 3.78, q: 0.945, vw: 10, vh: 10, vmin: 10, vmax: 10 };
 const EM_PER_UNIT: Record<string, number> = { em: 1, "%": 0.01, ex: 0.5, ch: 0.5 };
 
@@ -254,8 +259,10 @@ interface Props extends Record<BoxProp, Length | null> {
   scaledAway: boolean;
   color: Paint | null | "inherit";
   textFill: Paint | null | "inherit";
-  /** The colour set by a rule that may not apply. */
+  /** Set by rules that may not apply. */
   doubtfulColor: Paint;
+  doubtfulBackground: Paint;
+  doubtfulBox: Declared;
   /** Perhaps coloured by a rule there was no budget left to check. */
   recolored: boolean;
   backgroundColor: Paint | null;
@@ -454,7 +461,6 @@ const SELECTOR_PIECE = new RegExp(
 const OTHER_STATE = /^(?:hover|active|focus.*|visited|target|before|after|first-l.*|selection|marker|placeholder|backdrop)$/;
 const MAX_SELECTOR_LENGTH = 10_000;
 const MAX_COMPOUNDS = 100;
-const MAX_NESTING = 5;
 
 /** Undefined for a selector that is invalid or never applies; exact is false when only part of it is understood. */
 function parseSelector(selector: string): { parts: Compound[]; exact: boolean } | undefined {
@@ -516,12 +522,16 @@ function paintsBackground({ backgroundColor, backgroundImage }: Declared): boole
   return !!backgroundImage?.value || (!!backgroundColor && backgroundColor.value?.[3] !== 0);
 }
 
+function couldHide(declared: Declared, parent: Style): boolean {
+  const clipped: Declared = { position: { value: "absolute", rank: 0 }, clipsOverflow: { value: true, rank: 0 } };
+  return textHidden(computeStyle(parent, "", { ...clipped, ...declared }));
+}
+
 /** What a rule could do to an element, combined with whatever else is declared for it. */
 function worstCase(declared: Declared): Declared {
   const worst: Declared = {};
   const assume = setter(worst, HINT_RANK);
-  const clipped: Declared = { position: { value: "absolute", rank: 0 }, clipsOverflow: { value: true, rank: 0 } };
-  if (textHidden(computeStyle(NEARLY_HIDDEN, "", { ...clipped, ...declared }))) assume("gone", true);
+  if (couldHide(declared, NEARLY_HIDDEN)) assume("gone", true);
   if (paintsBackground(declared)) assume("backgroundColor", null);
   if (declared.color || declared.textFill) assume("recolored", true);
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
@@ -533,9 +543,12 @@ function worstCase(declared: Declared): Declared {
 function doubtfulCase(declared: Declared): Declared {
   const doubt: Declared = {};
   if (paintsBackground(declared)) doubt.backgroundImage = { value: true, rank: INLINE_RANK - 1 };
+  if (declared.backgroundColor?.value) doubt.doubtfulBackground = { value: declared.backgroundColor.value, rank: 0 };
+  const { position, clipsOverflow } = declared;
+  if (position || clipsOverflow?.value) doubt.doubtfulBox = { value: { ...(position && { position }), ...(clipsOverflow && { clipsOverflow }) }, rank: 0 };
   const color = (declared.textFill ?? declared.color)?.value;
   if (color && color !== "inherit") doubt.doubtfulColor = { value: color, rank: 0 };
-  if (textHidden(computeStyle({ ...PAGE_STYLE, background: undefined }, "", declared))) doubt.doubtful = { value: true, rank: 0 };
+  if (color === null || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
   return doubt;
 }
 
@@ -578,8 +591,11 @@ function mediaFeature(term: string): Verdict {
   const [, bound, side] = /^(min-|max-)?(?:device-)?(width|height)$/.exec(name ?? "") ?? [];
   const limit = side && parseLength(value);
   if (limit && !!bound === (op === ":")) {
-    const room = (side === "width" ? SCREEN_WIDTH : SCREEN_HEIGHT) - toPx(limit, 16, 16);
-    return bound === "min-" || op[0] === ">" ? room > 0 || (room === 0 && op !== ">") : room < 0 || (room === 0 && op !== "<");
+    const [smallest, largest] = SCREEN[side as "width" | "height"].map((size) => {
+      const room = size - toPx(limit, 16, 16);
+      return bound === "min-" || op[0] === ">" ? room > 0 || (room === 0 && op !== ">") : room < 0 || (room === 0 && op !== "<");
+    });
+    return smallest === largest ? smallest : undefined;
   }
   if (op !== ":") return undefined;
   if (name === "orientation") return value === "landscape";
@@ -596,27 +612,28 @@ function mediaApplies(list: string): Verdict {
   return queries.includes(true) ? true : queries.includes(undefined) ? undefined : false;
 }
 
-/** Checks one declaration, and only for the properties read here. */
+/** Checks one declaration, and only for properties whose every value is known here. */
 function supportsApplies(condition: string): Verdict {
   const [, negated, name, value] = /^(not ?)?\( ?([a-z-]+) ?: ?([^()]+?) ?\)$/.exec(condition.replace(/\s+/g, " ").trim().toLowerCase()) ?? [];
   let known: Verdict;
-  if (name) setProperty(name, value, (_, parsed) => { if (parsed !== undefined) known = true; });
+  if (/^(?:display|visibility|position)$/.test(name)) setProperty(name, value, (_, parsed) => { if (parsed !== undefined) known = true; });
   return negated ? not(known) : known;
 }
 
 function blockApplies(prelude: string): Verdict {
-  const [, name, condition] = /^@([\w-]+)([^]*)$/.exec(prelude) ?? [];
-  switch (name?.toLowerCase()) {
+  const [, name, condition] = /^@((?:[\w-]|\\[0-9a-f]{1,6} ?|\\[^])+)([^]*)$/i.exec(prelude) ?? [];
+  const keyword = unescapeCss(name ?? "").toLowerCase();
+  switch (keyword) {
     case "layer": return true;
     case "media": return mediaApplies(condition);
     case "supports": return supportsApplies(condition);
-    default: return false;
+    default: return /^(?:-[a-z]+-)?(?:font-[a-z-]+|keyframes|page|viewport|import|charset|namespace|property|counter-style)$/.test(keyword) ? false : undefined;
   }
 }
 
 function parseStylesheet(source: string, into: Stylesheet, media: Verdict): void {
   const css = stripCssComments(source).replace(/<!--|-->/g, " ");
-  /** Whether each block we are in is certain to apply. Not every client reads rules nested in another rule. */
+  /** Whether each block we are in is certain to apply. */
   const certain = [media === true];
   for (let pos = 0; pos < css.length;) {
     while (/\s/.test(css[pos] ?? "")) pos++;
@@ -634,10 +651,11 @@ function parseStylesheet(source: string, into: Stylesheet, media: Verdict): void
     }
     const end = findTopLevel(css, pos, "}");
     const block = css.slice(pos, end);
-    const inRule = block.includes("{") && !atRule && certain.length < MAX_NESTING;
-    if (!atRule) addRule(into, prelude.slice(prelude.lastIndexOf(";") + 1).replace(/& ?/g, ""), block, certain[certain.length - 1]);
-    if (inRule) certain.push(false);
-    else pos = end + 1;
+    pos = end + 1;
+    if (atRule) continue;
+    addRule(into, prelude, block, certain[certain.length - 1]);
+    // Not every client reads nested rules, and most of them apply inside this one.
+    if (block.includes("{")) addRule(into, prelude, block.replace(/[^;{}]*\{|\}/g, ";"), false);
   }
 }
 
@@ -657,14 +675,17 @@ interface Style {
   background?: Paint;
   /** An image, or a rule that may not apply, may cover the background. */
   covered: boolean;
+  /** The text colour is one we cannot work out. */
+  unresolved: boolean;
   doubtful: boolean;
   doubtfulColor?: Paint;
+  doubtfulBackground?: Paint;
   preserve: boolean;
 }
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, doubtful: false, preserve: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolved: false, doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
@@ -710,12 +731,15 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   );
 
   const color = get("color");
+  const fill = get("textFill");
   if (color !== undefined && color !== "inherit") style.color = color;
   if (color !== undefined || get("doubtfulColor")) style.doubtfulColor = get("doubtfulColor");
-  const fill = get("textFill");
+  if ((color !== undefined && color !== "inherit") || fill === null) style.unresolved = color === null || fill === null;
   if (fill !== undefined && fill !== "inherit") style.textFill = fill;
   style.recolored ||= !!get("recolored");
-  style.doubtful ||= !!get("doubtful");
+  const box = get("doubtfulBox");
+  const sliver = (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n < 5);
+  style.doubtful ||= !!get("doubtful") || !!(clips && sliver) || (!!box && computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box }).gone);
 
   const backgroundColor = get("backgroundColor");
   const image = get("backgroundImage");
@@ -724,6 +748,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   else if (backgroundColor) background = over(backgroundColor, background);
   if (!get("clipsToText")) {
     style.background = background;
+    if (backgroundColor !== undefined || get("doubtfulBackground")) style.doubtfulBackground = get("doubtfulBackground");
     style.covered = !!image || (parent.covered && !(backgroundColor && backgroundColor[3] >= 1 - VISIBLE_ALPHA));
   } else if ((backgroundColor !== undefined || image) && (textPaint(style)?.[3] ?? 1) <= VISIBLE_ALPHA) {
     // The background is painted through see-through letters.
@@ -747,8 +772,16 @@ function textHidden(style: Style): boolean {
   return paint[3] <= VISIBLE_ALPHA || (!style.covered && matchesBackground(style));
 }
 
-function matchesBackground(style: Style, paint = textPaint(style)): boolean {
-  return !!paint && !!style.background && sameColor(over(paint, style.background)!, style.background);
+function matchesBackground(style: Style, paint = textPaint(style), background = style.background): boolean {
+  return !!paint && !!background && sameColor(over(paint, background)!, background);
+}
+
+/** For text that is not hidden for certain. */
+function mayBeHidden(style: Style): boolean {
+  const { doubtfulColor, doubtfulBackground } = style;
+  return style.doubtful || style.unresolved || (style.covered && matchesBackground(style)) ||
+    (!!doubtfulColor && (matchesBackground(style, doubtfulColor) || matchesBackground(style, doubtfulColor, doubtfulBackground))) ||
+    (!!doubtfulBackground && matchesBackground(style, textPaint(style), doubtfulBackground));
 }
 
 const LATIN1_ENTITIES =
@@ -1184,7 +1217,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (style.doubtful || (style.covered && matchesBackground(style)) || matchesBackground(style, style.doubtfulColor ?? null)) doubtfulChars += visibleLength(raw);
+    if (mayBeHidden(style)) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
