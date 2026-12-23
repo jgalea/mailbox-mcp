@@ -24,11 +24,11 @@ beforeEach(() => {
 });
 
 // Stateful JMAP server: one account, real patch semantics.
-function jmapServer(emails: Record<string, any>, identities = ["me@x.com"]) {
+function jmapServer(emails: Record<string, any>, identities = ["me@example.com"]) {
   const boxes = [["in","Inbox","inbox"],["arch","Archive","archive"],["dr","Drafts","drafts"],["se","Sent","sent"],["tr","Trash","trash"],["wk","Work",null]].map(([id,name,role]) => ({ id, name, role }));
   const calls: any[] = [];
   mockFetch.mockImplementation(async (url: string, init: any) => {
-    if (url.includes("well-known")) return { ok: true, json: async () => ({ apiUrl: "https://j.x.com/api", downloadUrl: "https://j.x.com/d/{accountId}/{blobId}/{name}", uploadUrl: "https://j.x.com/u/{accountId}/", primaryAccounts: { "urn:ietf:params:jmap:mail": "u" } }) };
+    if (url.includes("well-known")) return { ok: true, json: async () => ({ apiUrl: "https://jmap.example.com/api", downloadUrl: "https://jmap.example.com/d/{accountId}/{blobId}/{name}", uploadUrl: "https://jmap.example.com/u/{accountId}/", primaryAccounts: { "urn:ietf:params:jmap:mail": "u" } }) };
     const out: any[] = [];
     for (const [name, a, id] of JSON.parse(init.body).methodCalls) {
       calls.push([name, a]);
@@ -54,13 +54,13 @@ function jmapServer(emails: Record<string, any>, identities = ["me@x.com"]) {
   });
   return calls;
 }
-const jmap = () => new JmapProvider("j.x.com", "me@x.com", "u", "p");
+const jmap = () => new JmapProvider("jmap.example.com", "me@example.com", "u", "p");
 
 describe("changes that stop inside a batch", () => {
   it("records the IMAP messages changed before a refusal, and undo reverses them", async () => {
     let n = 0;
     const imap: any = { ...lock, messageFlagsAdd: vi.fn(async () => ++n <= 500), messageFlagsRemove: vi.fn(async () => true) };
-    const provider = new ImapProvider(imap, {} as any, "me@x.com");
+    const provider = new ImapProvider(imap, {} as any, "me@example.com");
     const ids = Array.from({ length: 800 }, (_, i) => "INBOX:" + (i + 1));
     const res = await handleToolCall("batch_modify_emails", { account: "a", message_ids: ids, add_labels: ["STARRED"] }, ctx(provider));
     const [tx] = listTransactions();
@@ -73,7 +73,7 @@ describe("changes that stop inside a batch", () => {
 
   it("counts an IMAP message whose second flag change was refused", async () => {
     const imap: any = { ...lock, messageFlagsAdd: async () => true, messageFlagsRemove: async () => false };
-    await handleToolCall("batch_modify_emails", { account: "a", message_ids: ["INBOX:1", "INBOX:2"], add_labels: ["STARRED", "UNREAD"] }, ctx(new ImapProvider(imap, {} as any, "me@x.com")));
+    await handleToolCall("batch_modify_emails", { account: "a", message_ids: ["INBOX:1", "INBOX:2"], add_labels: ["STARRED", "UNREAD"] }, ctx(new ImapProvider(imap, {} as any, "me@example.com")));
     expect(listTransactions()[0].message_ids).toEqual(["INBOX:1"]);
   });
 
@@ -112,20 +112,20 @@ describe("JMAP messages in a single mailbox", () => {
 
 describe("sending", () => {
   it("a JMAP draft without from uses the identity send uses, so it can be sent", async () => {
-    jmapServer({}, ["real@x.com"]);
+    jmapServer({}, ["real@example.com"]);
     const provider = jmap();
-    const id = await provider.createDraft(["b@y.com"], "s", "b");
+    const id = await provider.createDraft(["b@example.net"], "s", "b");
     await expect(provider.sendDraft(id)).resolves.toBe(id);
   });
 
   it("a send some recipients were refused on counts as sent and names them", async () => {
-    const smtp: any = { sendMail: async () => ({ messageId: "<x>", accepted: ["a@y.com"], rejected: ["b@y.com"] }) };
-    const res = await handleToolCall("send_email", { account: "a", to: ["a@y.com", "b@y.com"], subject: "s", body: "b", confirm_new_recipient: true }, ctx(new ImapProvider(lock as any, smtp, "me@x.com")));
+    const smtp: any = { sendMail: async () => ({ messageId: "<x>", accepted: ["a@example.net"], rejected: ["b@example.net"] }) };
+    const res = await handleToolCall("send_email", { account: "a", to: ["a@example.net", "b@example.net"], subject: "s", body: "b", confirm_new_recipient: true }, ctx(new ImapProvider(lock as any, smtp, "me@example.com")));
     expect(res.isError).toBeUndefined();
     expect(res.content[0].text).toMatch(/^Email sent\. Message ID: <x>/);
-    expect(res.content[0].text).toMatch(/refused these recipients.*: b@y\.com\..*do not send it to everyone again/);
+    expect(res.content[0].text).toMatch(/refused these recipients.*: b@example\.net\..*do not send it to everyone again/);
     const log = join(process.env.MAILBOX_MCP_LOG_DIR!, "sends.jsonl");
-    expect(existsSync(log) && readFileSync(log, "utf-8")).toContain("b@y.com");
+    expect(existsSync(log) && readFileSync(log, "utf-8")).toContain("b@example.net");
   });
 });
 
@@ -134,7 +134,7 @@ it("IMAP refuses a flag the mailbox cannot store, before changing anything", asy
   const mailbox = { permanentFlags: new Set(["\\Seen", "\\Flagged"]) };
   const connection: any = { state: 3, states: { SELECTED: 3 }, capabilities: new Map(), enabled: new Set(), mailbox, log: { warn() {} }, exec: async (_: string, a: any) => { sent.push(a); return { next() {} }; } };
   const imap: any = { ...lock, mailbox, messageFlagsAdd: (uid: number, flags: string[], o: any) => store(connection, String(uid), flags, { operation: "add", ...o }) };
-  const provider = new ImapProvider(imap, {} as any, "me@x.com");
+  const provider = new ImapProvider(imap, {} as any, "me@example.com");
   await expect(provider.modifyLabels("INBOX:1", ["STARRED", "Project"], [])).rejects.toThrow("cannot store Project");
   expect(sent).toEqual([]);
   await provider.modifyLabels("INBOX:1", ["STARRED"], []);
