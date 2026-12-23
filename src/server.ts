@@ -113,25 +113,29 @@ const server = new Server(
 );
 
 const accountManager = new AccountManager();
-const providerCache = new Map<string, Promise<MailProvider>>();
+const providerCache = new Map<string, { config: string; provider: Promise<MailProvider> }>();
 
 async function getProvider(alias: string): Promise<MailProvider> {
+  // Looked up before the cache: an account removed or replaced in accounts.json
+  // must not stay reachable, without its guards, through a connection opened earlier.
+  const account = accountManager.getAccount(alias);
+  const config = JSON.stringify(account);
   const cached = providerCache.get(alias);
-  if (cached) return cached;
+  if (cached?.config === config) return cached.provider;
 
   // The promise is cached so parallel first calls share one connection.
-  const pending: Promise<MailProvider> = createProvider(alias, accountManager.getAccount(alias), accountManager.getConfigDir(), {
+  const pending: Promise<MailProvider> = createProvider(alias, account, accountManager.getConfigDir(), {
     // Evict the cached provider so the next tool call opens a fresh connection.
     onImapClose: () => {
-      if (providerCache.get(alias) === pending) {
+      if (providerCache.get(alias)?.provider === pending) {
         providerCache.delete(alias);
         console.error(`IMAP connection closed for "${alias}"; will reconnect on next request`);
       }
     },
   });
-  providerCache.set(alias, pending);
+  providerCache.set(alias, { config, provider: pending });
   pending.catch(() => {
-    if (providerCache.get(alias) === pending) providerCache.delete(alias);
+    if (providerCache.get(alias)?.provider === pending) providerCache.delete(alias);
   });
   return pending;
 }

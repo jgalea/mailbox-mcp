@@ -105,6 +105,7 @@ registerTool(
       const { authenticateGmail } = await import("../auth/gmail-oauth.js");
       await authenticateGmail(ctx.accountManager.getConfigDir(), alias);
       ctx.accountManager.addAccount(alias, config);
+      ctx.clearProviderCache?.(alias);
       return { content: [{ type: "text", text: `Gmail account "${alias}" (${email}) authenticated successfully.` }] };
     }
 
@@ -134,6 +135,7 @@ registerTool(
       ctx.accountManager.addAccount(alias, { provider: "imap", email, host, port, smtpHost, smtpPort, ...guards });
       const { encryptCredentials } = await import("../auth/imap-auth.js");
       encryptCredentials(ctx.accountManager.getConfigDir(), alias, { username, password }, passphrase);
+      ctx.clearProviderCache?.(alias);
       return { content: [{ type: "text", text: `IMAP account "${alias}" (${email}) configured. Credentials encrypted.` }] };
     }
 
@@ -181,6 +183,7 @@ registerTool(
       ctx.accountManager.addAccount(alias, config);
       const { encryptJmapCredentials } = await import("../auth/jmap-auth.js");
       encryptJmapCredentials(ctx.accountManager.getConfigDir(), alias, { username, password }, passphrase);
+      ctx.clearProviderCache?.(alias);
       return { content: [{ type: "text", text: `JMAP account "${alias}" (${email}) configured. Credentials encrypted.` }] };
     }
 

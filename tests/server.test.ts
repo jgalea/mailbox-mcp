@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountManager } from "../src/accounts.js";
@@ -60,6 +60,31 @@ describe("provider cache", () => {
     });
     await Promise.all([listLabels(), listLabels(), listLabels()]);
     expect(h.createProvider).toHaveBeenCalledTimes(1);
+  });
+
+  const rewriteAccounts = async (accounts: Record<string, unknown>) => {
+    writeFileSync(join(dir, "accounts.json"), JSON.stringify({ accounts }));
+    // Any account change makes the running server read the file again.
+    await rpc("tools/call", { name: "remove_account", arguments: { alias: "missing" } });
+  };
+
+  it("stops serving an account that was removed from accounts.json", async () => {
+    const list = vi.fn().mockResolvedValue([]);
+    h.createProvider.mockResolvedValue({ type: "gmail", capabilities: CAPS, listLabels: list });
+    await listLabels();
+    await rewriteAccounts({});
+    const res = await listLabels();
+    expect(JSON.stringify(res)).toContain('Account \\"work\\" not found');
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a new connection when the account's settings changed", async () => {
+    h.createProvider.mockImplementation(async () => ({ type: "gmail", capabilities: CAPS, listLabels: vi.fn().mockResolvedValue([]) }));
+    await listLabels();
+    await rewriteAccounts({ work: { provider: "gmail", email: "other@example.com" } });
+    await listLabels();
+    expect(h.createProvider).toHaveBeenCalledTimes(2);
+    expect(h.createProvider.mock.calls[1][1]).toMatchObject({ email: "other@example.com" });
   });
 
   it("does not cache a failed connection attempt", async () => {
