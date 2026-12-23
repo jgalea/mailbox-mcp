@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Attachment } from "./interface.js";
+import { splitAddressList } from "./headers.js";
 import { stripCRLF } from "../security/validation.js";
 
 export interface BuildMimeOptions {
@@ -31,18 +32,14 @@ function base64Wrap(data: Buffer): string {
 }
 
 /**
- * Encode a header parameter value using RFC 2047 (Q-encoding) when it
- * contains non-ASCII characters — needed so international filenames
- * survive through to the recipient.
+ * A MIME header parameter. Non-ASCII values use the RFC 2231 `name*` form,
+ * after a quoted ASCII fallback for clients that don't read it.
  */
-function encodeHeaderParameter(value: string): string {
-  // eslint-disable-next-line no-control-regex
-  if (/^[\x20-\x7e]*$/.test(value) && !/[=?"]/.test(value)) {
-    return `"${value}"`;
-  }
-  const encoded = Buffer.from(value, "utf-8")
-    .toString("base64");
-  return `=?utf-8?B?${encoded}?=`;
+function headerParam(name: string, value: string): string {
+  const quoted = (v: string) => `${name}="${v.replace(/["\\]/g, "\\$&")}"`;
+  if (/^[\x20-\x7e]*$/.test(value)) return quoted(value);
+  const pct = encodeURIComponent(value).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${quoted(value.replace(/[^\x20-\x7e]/g, "_"))};\r\n ${name}*=UTF-8''${pct}`;
 }
 
 /**
@@ -56,8 +53,13 @@ function encodeHeaderValue(value: string): string {
   if (/^[\x20-\x7e]*$/.test(value)) {
     return value;
   }
-  const encoded = Buffer.from(value, "utf-8").toString("base64");
-  return `=?utf-8?B?${encoded}?=`;
+  // An encoded-word is capped at 75 characters, and must not split a character.
+  const chunks = [""];
+  for (const ch of value) {
+    if (Buffer.byteLength(chunks[chunks.length - 1] + ch) > 39) chunks.push("");
+    chunks[chunks.length - 1] += ch;
+  }
+  return chunks.map((c) => `=?utf-8?B?${Buffer.from(c, "utf-8").toString("base64")}?=`).join("\r\n ");
 }
 
 /**
@@ -70,19 +72,19 @@ function encodeHeaderValue(value: string): string {
  * "AdministraciÃ³n" or worse. Subject was already handled; these were not.
  */
 export function encodeAddressList(list: string): string {
-  return list
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean)
+  return splitAddressList(list)
     .map((addr) => {
       const m = addr.match(/^(.*?)\s*<([^>]*)>$/);
       if (!m) return addr; // bare address, nothing to encode
-      const name = m[1].trim().replace(/^"(.*)"$/, "$1");
+      const name = m[1].trim().replace(/^"(.*)"$/, (_, q: string) => q.replace(/\\(.)/g, "$1"));
       const mailbox = m[2].trim();
       if (!name) return `<${mailbox}>`;
       // Already an encoded-word: leave it, or we double-encode.
       if (/^=\?[^?]+\?[BbQq]\?.*\?=$/.test(name)) return `${name} <${mailbox}>`;
-      if (/^[\x20-\x7e]*$/.test(name) && !/[,;:<>@"]/.test(name)) return `${name} <${mailbox}>`;
+      if (/^[\x20-\x7e]*$/.test(name)) {
+        const phrase = /[()<>@,;:\\"[\]]/.test(name) ? `"${name.replace(/["\\]/g, "\\$&")}"` : name;
+        return `${phrase} <${mailbox}>`;
+      }
       return `${encodeHeaderValue(name)} <${mailbox}>`;
     })
     .join(", ");
@@ -113,12 +115,21 @@ export function rfc5322Date(d: Date = new Date()): string {
   );
 }
 
+// RFC 5322 caps a line at 998 octets, so a long chain is folded between IDs.
+function referencesHeader(references: string): string {
+  const line = `References: ${stripCRLF(references)}`;
+  return Buffer.byteLength(line) > 998 ? line.split(/(?<!:)\s+/).join("\r\n ") : line;
+}
+
 /** Build a raw RFC 2822 message as a Buffer, with optional multipart/mixed attachments. */
 export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   const hasAttachments = !!opts.attachments && opts.attachments.length > 0;
   const bodyContentType = opts.html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8";
   // RFC 5322 forbids bare CR or LF; strict IMAP servers refuse the APPEND.
-  const body = opts.body.replace(/\r\n|\r|\n/g, "\r\n");
+  const text = opts.body.replace(/\r\n|\r|\n/g, "\r\n");
+  const longLine = text.split("\r\n").some((line) => Buffer.byteLength(line) > 998);
+  const bodyEncoding = longLine ? "base64" : "8bit";
+  const body = longLine ? base64Wrap(Buffer.from(text, "utf-8")) : text;
 
   const headers: string[] = [];
   headers.push(`Date: ${rfc5322Date()}`);
@@ -129,12 +140,12 @@ export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   if (opts.replyTo) headers.push(`Reply-To: ${encodeAddressList(stripCRLF(opts.replyTo))}`);
   headers.push(`Subject: ${encodeHeaderValue(stripCRLF(opts.subject))}`);
   if (opts.inReplyTo) headers.push(`In-Reply-To: ${stripCRLF(opts.inReplyTo)}`);
-  if (opts.references) headers.push(`References: ${stripCRLF(opts.references)}`);
+  if (opts.references) headers.push(referencesHeader(opts.references));
   headers.push("MIME-Version: 1.0");
 
   if (!hasAttachments) {
     headers.push(`Content-Type: ${bodyContentType}`);
-    headers.push("Content-Transfer-Encoding: 8bit");
+    headers.push(`Content-Transfer-Encoding: ${bodyEncoding}`);
     const raw = `${headers.join("\r\n")}\r\n\r\n${body}`;
     return Buffer.from(raw, "utf-8");
   }
@@ -145,17 +156,16 @@ export function buildRawMimeMessage(opts: BuildMimeOptions): Buffer {
   const parts: string[] = [];
   parts.push(`--${boundary}`);
   parts.push(`Content-Type: ${bodyContentType}`);
-  parts.push("Content-Transfer-Encoding: 8bit");
+  parts.push(`Content-Transfer-Encoding: ${bodyEncoding}`);
   parts.push("");
   parts.push(body);
 
   for (const att of opts.attachments!) {
     const safeName = stripCRLF(att.filename);
-    const nameParam = encodeHeaderParameter(safeName);
     parts.push(`--${boundary}`);
-    parts.push(`Content-Type: ${att.mimeType}; name=${nameParam}`);
+    parts.push(`Content-Type: ${att.mimeType}; ${headerParam("name", safeName)}`);
     parts.push("Content-Transfer-Encoding: base64");
-    parts.push(`Content-Disposition: attachment; filename=${nameParam}`);
+    parts.push(`Content-Disposition: attachment; ${headerParam("filename", safeName)}`);
     parts.push("");
     parts.push(base64Wrap(att.data));
   }

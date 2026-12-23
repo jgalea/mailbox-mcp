@@ -124,6 +124,27 @@ describe("AccountManager", () => {
     expect(new AccountManager(tempDir).getAccount("c").trustedSenders).toEqual(["x@example.net", "@partner.example"]);
   });
 
+  describe("accounts.json changed under a running manager", () => {
+    const gmail = (email: string) => ({ provider: "gmail" as const, email });
+    const edit = () => writeFileSync(join(tempDir, "accounts.json"), JSON.stringify({ accounts: { work: { ...gmail("w@example.com"), readOnly: true }, other: gmail("o@example.com") } }));
+
+    it("adding an account keeps what was written meanwhile", () => {
+      manager.addAccount("work", gmail("w@example.com"));
+      edit();
+      manager.addAccount("new", gmail("n@example.com"));
+      const fresh = new AccountManager(tempDir);
+      expect(Object.keys(fresh.listAccounts()).sort()).toEqual(["new", "other", "work"]);
+      expect(fresh.getAccount("work").readOnly).toBe(true);
+    });
+
+    it("removeAccount honours a safety setting added meanwhile", () => {
+      manager.addAccount("work", gmail("w@example.com"));
+      edit();
+      expect(() => manager.removeAccount("work")).toThrow(/safety settings \(readOnly\)/);
+      expect(new AccountManager(tempDir).getAccount("work").readOnly).toBe(true);
+    });
+  });
+
   describe("guarded accounts cannot be changed from a tool call", () => {
     const strict: AccountGuards = {
       readOnly: true, approval: "external", untrustedReadLock: "refuse", dailySendLimit: 5,

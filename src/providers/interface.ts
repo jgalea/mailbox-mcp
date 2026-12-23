@@ -144,7 +144,8 @@ export interface MailProvider {
   createLabel(name: string): Promise<Label>;
   deleteLabel(labelId: string): Promise<void>;
   modifyLabels(messageId: string, add: string[], remove: string[]): Promise<void>;
-  batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<void>;
+  /** `archived` lists messages that went to the archive because the change left them in no other mailbox. */
+  batchModifyLabels(messageIds: string[], add: string[], remove: string[]): Promise<{ archived: string[] } | void>;
 
   downloadAttachment(messageId: string, attachmentId: string): Promise<{ filename: string; data: Buffer; mimeType: string }>;
   inboxSummary(): Promise<{ total: number; unread: number; recent: EmailSummary[] }>;
@@ -158,6 +159,8 @@ export interface MailProvider {
   exportMessage(messageId: string): Promise<ExportedMessage>;
   messagesSince(since: string, folder?: string, maxResults?: number): Promise<EmailSummary[]>;
 
+  /** Every address the account sends as, aliases included. */
+  ownAddresses?(): Promise<string[]>;
   /** Whether any message on the account was sent to or received from `address`. Used by the new-recipient check. */
   hasCorrespondedWith?(address: string): Promise<boolean>;
   /** To/Cc/Bcc of an existing draft, so send_draft can run the recipient guards. */

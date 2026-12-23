@@ -2,12 +2,13 @@ import { closeSync, openSync, readFileSync, readSync, writeSync } from "node:fs"
 import { AccountManager, type AccountConfig } from "./accounts.js";
 import { createProvider } from "./provider-factory.js";
 import { loadAttachments } from "./security/attachment-loader.js";
-import { checkOutgoing } from "./security/send-guard.js";
-import { redactTokens, stripInvisibleChars } from "./security/sanitize.js";
+import { checkOutgoing, replyRecipients, reserveDailySlot } from "./security/send-guard.js";
+import { redactTokens, ResponseFence, stripInvisibleChars } from "./security/sanitize.js";
 import { recordSend } from "./sendlog.js";
-import { applyLabelChange } from "./label-ops.js";
-import { extractAddress } from "./providers/headers.js";
-import { allRecipients, isExpired, listPending, readPendingWithDigest, removePending, type PendingSend } from "./pending.js";
+import { applyLabelChange, UNLOGGED } from "./label-ops.js";
+import { extractAddress, strictAddress } from "./providers/headers.js";
+import { mayHaveBeenSent, PartialSendError } from "./providers/partial.js";
+import { allRecipients, claimPending, isExpired, listInterrupted, listPending, readInterrupted, readPendingWithDigest, removeInterrupted, removePending, restorePending, type PendingSend } from "./pending.js";
 import type { Attachment, MailProvider } from "./providers/interface.js";
 
 // The approve CLI is the other half of approval: "external". It is the only
@@ -83,50 +84,69 @@ export function openTty(os: NodeJS.Platform = process.platform): Terminal {
 
 // Terminal escapes, bidi overrides and zero-width characters can make the
 // screen show something other than what will be sent. Such a message is never
-// approved from here: the count is reported and the user rejects it.
+// approved from here: the count is reported and the user rejects it. A line
+// break belongs only in the body, where a CRLF counts as one but a lone \r does
+// not; anywhere else it could draw a line that looks like another field.
 export function hiddenCharacterCount(spec: PendingSend): number {
-  const fields = [spec.from ?? "", ...spec.to, ...spec.cc, ...spec.bcc, spec.subject, spec.body, ...spec.attachments.flatMap((a) => [a.name, a.path])];
-  return fields.reduce((n, f) => n + stripInvisibleChars(f).removed + (f.match(CONTROL_CHARS)?.length ?? 0), 0);
+  const target = spec.action.kind === "send" ? "" : spec.action.kind === "sendDraft" ? spec.action.draftId : spec.action.messageId;
+  const oneLine = [spec.account, spec.from ?? "", ...spec.to, ...spec.cc, ...spec.bcc, spec.subject, target, ...spec.attachments.flatMap((a) => [a.name, a.path])];
+  const count = (f: string) => stripInvisibleChars(f).removed + (f.match(CONTROL_CHARS)?.length ?? 0);
+  return oneLine.reduce((n, f) => n + count(f) + (f.match(/\n/g)?.length ?? 0), count(lineBreaks(spec.body)));
 }
+
+const lineBreaks = (text: string): string => text.replace(/\r\n/g, "\n");
 
 function display(text: string): string {
   return stripInvisibleChars(text).text.replace(CONTROL_CHARS, "?");
 }
 
+const displayLine = (text: string): string => display(text).replace(/\n/g, "?").replace(/\t/g, " ");
+
 function describeAction(spec: PendingSend): string | null {
   switch (spec.action.kind) {
     case "reply":
-      return `Reply to message ${spec.action.messageId}${spec.action.replyAll ? " (reply all; the provider fills Cc from the original)" : ""}.`;
+      return `Reply to message ${displayLine(spec.action.messageId)}${spec.action.replyAll ? " (reply all)" : ""}.`;
     case "forward":
-      return `Forward of message ${spec.action.messageId}; the provider appends the original below the note.`;
+      return `Forward of message ${displayLine(spec.action.messageId)}; the provider appends the original below the note.`;
     case "sendDraft":
-      return `Sends draft ${spec.action.draftId} exactly as it was when queued; approve refuses if the draft changed since. Open the draft in your mail client to review its body.`;
+      return `Sends draft ${displayLine(spec.action.draftId)} exactly as it was when queued; approve refuses if the draft changed since. Open the draft in your mail client to review its body.`;
     default:
       return null;
   }
 }
 
-export function formatPending(spec: PendingSend, now: number = Date.now(), full = true): string {
+const INTERRUPTED = "interrupted, may already have been sent";
+
+export function formatPending(spec: PendingSend, now: number = Date.now(), full = true, interrupted = false): string {
+  const status = interrupted ? `  ${INTERRUPTED}` : isExpired(spec, now) ? "  EXPIRED" : "";
   const lines = [
-    `${spec.id}  ${spec.account}  ${spec.tool}  queued ${spec.createdAt}${isExpired(spec, now) ? "  EXPIRED" : ""}`,
-    `  reason:      ${spec.reason === "untrusted-read" ? `untrusted-read lock (${display(spec.taintedBy ?? "")})` : "approval: external"}`,
-    `  from:        ${spec.from ? display(spec.from) : "(account default)"}`,
-    `  to:          ${display(spec.to.join(", "))}`,
+    `${spec.id}  ${displayLine(spec.account)}  ${displayLine(spec.tool)}  queued ${displayLine(spec.createdAt)}${status}`,
+    `  reason:      ${spec.reason === "untrusted-read" ? `untrusted-read lock (${displayLine(spec.taintedBy ?? "")})` : "approval: external"}`,
+    `  from:        ${spec.from ? displayLine(spec.from) : "(account default)"}`,
+    `  to:          ${displayLine(spec.to.join(", "))}`,
   ];
-  if (spec.cc.length) lines.push(`  cc:          ${display(spec.cc.join(", "))}`);
-  if (spec.bcc.length) lines.push(`  bcc:         ${display(spec.bcc.join(", "))}`);
-  lines.push(`  subject:     ${spec.subject ? display(spec.subject) : "(draft subject)"}`);
+  if (spec.cc.length) lines.push(`  cc:          ${displayLine(spec.cc.join(", "))}`);
+  if (spec.bcc.length) lines.push(`  bcc:         ${displayLine(spec.bcc.join(", "))}`);
+  lines.push(`  subject:     ${spec.subject ? displayLine(spec.subject) : "(draft subject)"}`);
   if (spec.attachments.length) {
-    lines.push(`  attachments: ${spec.attachments.map((a) => `${display(a.name)} (${a.size} bytes)`).join(", ")}`);
+    lines.push(`  attachments: ${spec.attachments.map((a) => `${displayLine(a.name)} (${a.size} bytes)`).join(", ")}`);
   }
   const note = describeAction(spec);
   if (note) lines.push(`  note:        ${note}`);
+  const omitted = spec.action.kind === "forward" ? spec.action.omitted ?? [] : [];
+  if (omitted.length) {
+    lines.push(
+      `  not included: ${omitted.length} attachment(s) of the original message:`,
+      ...new ResponseFence().header(omitted.map(displayLine).join("\n"), "filename").split("\n").map((l) => `    ${l}`),
+      "    To include them, reject this and ask for them to be saved with download_attachment and passed in attachments.",
+    );
+  }
   if (full) {
     if (spec.attachments.length) {
-      for (const a of spec.attachments) lines.push(`  attachment path: ${display(a.path)}`);
+      for (const a of spec.attachments) lines.push(`  attachment path: ${displayLine(a.path)}`);
     }
     if (spec.html) lines.push("  body is HTML");
-    lines.push("  body:", "  ----", ...(spec.body ? display(spec.body).split("\n").map((l) => `  ${l}`) : ["  (see note)"]), "  ----");
+    lines.push("  body:", "  ----", ...(spec.body ? display(lineBreaks(spec.body)).split("\n").map((l) => `  ${l}`) : ["  (see note)"]), "  ----");
   }
   return lines.join("\n");
 }
@@ -138,12 +158,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   const [command, id] = argv;
 
   if (command === "pending") {
+    const interrupted = listInterrupted();
     const queue = listPending();
-    if (queue.length === 0) {
+    if (queue.length + interrupted.length === 0) {
       print("No sends waiting for approval.");
       return 0;
     }
-    print(queue.map((spec) => formatPending(spec, now, false)).join("\n\n"));
+    print([...interrupted.map((spec) => formatPending(spec, now, false, true)), ...queue.map((spec) => formatPending(spec, now, false))].join("\n\n"));
     return 0;
   }
 
@@ -153,33 +174,42 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       return 2;
     }
     let found: { spec: PendingSend; digest: string } | undefined;
+    let interrupted: PendingSend | undefined;
     try {
+      if (command === "reject") return reject(id, print);
       found = readPendingWithDigest(id);
+      if (!found) interrupted = readInterrupted(id);
     } catch (err) {
       print((err as Error).message);
       return 1;
     }
+    if (interrupted) {
+      print(formatPending(interrupted, now, true, true));
+      if (command === "show") return 0;
+      print(`Not sent: an earlier approval of ${id} was ${INTERRUPTED}. Check the Sent folder, then run \`mailbox-mcp reject ${id}\` to clear it.`);
+      return 1;
+    }
     if (!found) {
-      print(`No pending send with id ${id}. Run \`mailbox-mcp pending\` to list the queue.`);
+      print(notFound(id));
       return 1;
     }
     if (command === "show") {
       print(formatPending(found.spec, now));
       return 0;
     }
-    if (command === "reject") {
-      removePending(found.spec.id);
-      print(`Rejected ${found.spec.id}. Nothing was sent.`);
-      return 0;
+    try {
+      return await approve(id, found.spec, found.digest, deps, print, now);
+    } catch (err) {
+      print(`Not sent: ${failure(err)}`);
+      return 1;
     }
-    return approve(found.spec, found.digest, deps, print, now);
   }
 
   if (command === "search" || command === "modify") {
     try {
       return await (command === "search" ? searchCommand : modifyCommand)(argv.slice(1), deps, print, printErr);
     } catch (err) {
-      printErr(`${command} failed: ${redactTokens(display(((err as Error).message ?? String(err)).split("\n")[0]))}`);
+      printErr(`${command} failed: ${failure(err)}`);
       return 1;
     }
   }
@@ -192,7 +222,24 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   return 2;
 }
 
-async function approve(spec: PendingSend, digest: string, deps: CliDeps, print: (line: string) => void, now: number): Promise<number> {
+function failure(err: unknown): string {
+  return redactTokens(display(((err as Error).message ?? String(err)).split("\n")[0]));
+}
+
+const notFound = (id: string): string => `No pending send with id ${id}. Run \`mailbox-mcp pending\` to list the queue.`;
+
+// Works by id alone, so an entry too damaged to parse can still be cleared.
+function reject(id: string, print: (line: string) => void): number {
+  if (removePending(id)) print(`Rejected ${id}. Nothing was sent.`);
+  else if (removeInterrupted(id)) print(`Removed ${id}. It was ${INTERRUPTED}; check the Sent folder.`);
+  else {
+    print(notFound(id));
+    return 1;
+  }
+  return 0;
+}
+
+async function approve(id: string, spec: PendingSend, digest: string, deps: CliDeps, print: (line: string) => void, now: number): Promise<number> {
   print(formatPending(spec, now));
   if (isExpired(spec, now)) {
     print(`Not sent: ${spec.id} was queued more than 7 days ago and has expired. Run \`mailbox-mcp reject ${spec.id}\` to remove it, or ask for the message again.`);
@@ -240,6 +287,15 @@ async function approve(spec: PendingSend, digest: string, deps: CliDeps, print: 
       }
       recipients = await provider.getDraftRecipients!(spec.action.draftId);
     }
+    if (spec.action.kind === "reply") {
+      const original = await provider.readMessage(spec.action.messageId);
+      const derived = await replyRecipients(provider, config, original, !!spec.action.replyAll, spec.from);
+      const cc = [...derived.cc, ...(spec.action.extraCc ?? [])];
+      if (addressSet(derived.to) !== addressSet(spec.to) || addressSet(cc) !== addressSet(spec.cc)) {
+        print("Not sent: the reply would now go to different recipients than the ones shown. Reject this entry and queue the reply again.");
+        return 1;
+      }
+    }
     // The user is approving in person, so the two confirmations are given;
     // the allowlist and the daily cap are re-checked against today's state.
     const error = await checkOutgoing({
@@ -269,29 +325,68 @@ async function approve(spec: PendingSend, digest: string, deps: CliDeps, print: 
       print("Not sent. The message stays in the queue.");
       return 1;
     }
-
-    // What was displayed came from memory; make sure the file on disk is still
-    // that same message before acting in its name.
-    if (readPendingWithDigest(spec.id)?.digest !== digest) {
-      print(`Not sent: the pending file for ${spec.id} changed or disappeared while you were approving. Run \`mailbox-mcp show ${spec.id}\` and start again.`);
+    // The prompt can stay open for a while, and the draft can be edited meanwhile.
+    const edited = await draftUnchanged(spec, provider);
+    if (edited !== null) {
+      print(`Not sent: ${edited}`);
       return 1;
     }
 
-    let messageId: string;
+    const slot = reserveDailySlot(spec.account, config);
+    if (typeof slot === "string") {
+      print(`Not sent: ${slot}`);
+      return 1;
+    }
     try {
-      messageId = await dispatch(spec, provider, attachments);
-    } catch (err) {
-      print(`Send failed: ${redactTokens((err as Error).message ?? String(err))}. The message stays in the queue.`);
-      return 1;
+      // What was displayed came from memory; the claim makes sure the file on
+      // disk is still that same message and that nobody else is sending it.
+      if (!claimPending(id, digest)) {
+        print(`Not sent: the pending file for ${id} changed or disappeared while you were approving. Run \`mailbox-mcp show ${id}\` and start again.`);
+        return 1;
+      }
+      let messageId: string;
+      let refused = "";
+      try {
+        messageId = await dispatch(spec, provider, attachments).catch((err) => {
+          if (!(err instanceof PartialSendError)) throw err;
+          refused = err.message;
+          return err.messageId;
+        });
+      } catch (err) {
+        if (mayHaveBeenSent(err)) {
+          recordSend(spec.account, spec.tool, recipients);
+          print(`Send interrupted: ${failure(err)}. The server never confirmed it, so the message may already have been sent. Check the Sent folder, then run \`mailbox-mcp reject ${id}\` to clear the entry.`);
+          return 1;
+        }
+        restorePending(id);
+        print(`Send failed: ${failure(err)}. The message stays in the queue.`);
+        return 1;
+      }
+      print(`Sent. Message ID: ${messageId}`);
+      if (refused) print(display(refused));
+      if (!recordSend(spec.account, spec.tool, recipients)) {
+        print("The message went out, but it could not be written to the send log, so it does not count towards the daily limit.");
+      }
+      try {
+        removeInterrupted(id);
+      } catch {
+        print(`The message went out, but its queue entry could not be removed. Run \`mailbox-mcp reject ${id}\` to clear it.`);
+      }
+      return 0;
+    } finally {
+      slot();
     }
-    recordSend(spec.account, spec.tool, recipients);
-    removePending(spec.id);
-    print(`Sent. Message ID: ${messageId}`);
-    return 0;
   } finally {
-    tty.close();
+    try {
+      tty.close();
+    } catch {
+      // The outcome is already printed.
+    }
   }
 }
+
+// An entry that is not exactly one address is compared whole, never by the address it seems to hold.
+const addressSet = (list: string[]): string => list.map((a) => strictAddress(a) ?? a).sort().join("\n");
 
 // A queued send_draft is bound to the draft as it was at queue time: same
 // provider fingerprint and the same recipient set, or it is refused.
@@ -304,8 +399,7 @@ async function draftUnchanged(spec: PendingSend, provider: MailProvider): Promis
   if (current !== spec.action.fingerprint) {
     return `draft ${spec.action.draftId} changed since it was queued. Reject this entry and queue the send again after reviewing the draft.`;
   }
-  const set = (list: string[]) => list.map(extractAddress).sort().join(",");
-  if (set(await provider.getDraftRecipients(spec.action.draftId)) !== set(allRecipients(spec))) {
+  if (addressSet(await provider.getDraftRecipients(spec.action.draftId)) !== addressSet(allRecipients(spec))) {
     return `draft ${spec.action.draftId} now has different recipients than when it was queued. Reject this entry and queue the send again.`;
   }
   return null;
@@ -318,7 +412,7 @@ function dispatch(spec: PendingSend, provider: MailProvider, attachments: Attach
     case "send":
       return provider.sendMessage(spec.to, spec.subject, spec.body, { from: spec.from, cc, bcc, html: spec.html, attachments });
     case "reply":
-      return provider.replyToMessage(spec.action.messageId, spec.body, { from: spec.from, replyAll: spec.action.replyAll, cc, bcc, html: spec.html, attachments });
+      return provider.replyToMessage(spec.action.messageId, spec.body, { from: spec.from, replyAll: spec.action.replyAll, cc: spec.action.extraCc?.length ? spec.action.extraCc : undefined, bcc, html: spec.html, attachments });
     case "forward":
       return provider.forwardMessage(spec.action.messageId, spec.to, { from: spec.from, message: spec.body || undefined, html: spec.html, attachments });
     case "sendDraft":
@@ -432,13 +526,16 @@ async function modifyCommand(args: string[], deps: CliDeps, print: (line: string
   if (add.length > 0) {
     const known = new Set((await provider.listLabels()).flatMap((l) => [l.id.toLowerCase(), l.name.toLowerCase()]));
     for (const name of add) {
-      if (!known.has(name.toLowerCase())) {
+      // Outside Gmail these are message flags, not folders to create.
+      const isFlag = provider.type !== "gmail" && /^(starred|unread|\\.+)$/i.test(name);
+      if (!isFlag && !known.has(name.toLowerCase())) {
         await provider.createLabel(name);
         known.add(name.toLowerCase());
       }
     }
   }
   const tx = await applyLabelChange(provider, alias, ids, add, remove, "cli_modify");
+  if (!tx.id) printErr(UNLOGGED);
   print(JSON.stringify({ tx: tx.id, count: ids.length }));
   return 0;
 }

@@ -35,6 +35,17 @@ describe("SSRF prevention", () => {
 
   it("validateNoSSRF allows public URLs", () => {
     expect(() => validateNoSSRF("https://example.com")).not.toThrow();
+    expect(() => validateNoSSRF("https://example.com./jmap")).not.toThrow();
+    expect(() => validateNoSSRF("https://[2606:4700::1111]/")).not.toThrow();
+    expect(() => validateNoSSRF("https://fd-mail.example.com/")).not.toThrow();
+  });
+
+  it.each([
+    "https://[::1]/", "https://[::]/", "https://[::ffff:127.0.0.1]/", "https://[::ffff:10.1.2.3]/",
+    "https://[fd12:3456::1]/", "https://[fc80::1]/", "https://[fe90::1]/", "https://localhost./", "https://a.localhost/", "https://[::127.0.0.1]/", "https://[64:ff9b::7f00:1]/",
+    "https://metadata.google.internal./", "https://127.0.0.1./", "https://2130706433/", "https://0x7f000001/", "https://0177.0.0.1/",
+  ])("validateNoSSRF blocks %s", (url) => {
+    expect(() => validateNoSSRF(url)).toThrow("blocked");
   });
 });
 
@@ -54,6 +65,13 @@ describe("attachment path validation", () => {
   it("blocks path traversal", () => {
     expect(() => validateAttachmentPath("../../etc/passwd")).toThrow();
     expect(() => validateAttachmentPath("/etc/passwd")).toThrow();
+    expect(() => validateAttachmentPath("a/../../b")).toThrow();
+    expect(() => validateAttachmentPath("..\\..\\b")).toThrow();
+    expect(() => validateAttachmentPath("..")).toThrow();
+  });
+
+  it("allows consecutive dots inside a filename", () => {
+    expect(() => validateAttachmentPath("Quote...final.pdf")).not.toThrow();
   });
 
   it("allows simple filenames", () => {

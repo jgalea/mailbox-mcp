@@ -157,9 +157,14 @@ export async function getGmailClient(configDir: string, alias: string) {
   const oauth2Client = new OAuth2Client(clientId, clientSecret, REDIRECT_URI);
   oauth2Client.setCredentials(tokens);
 
+  let current = tokens;
   oauth2Client.on("tokens", (newTokens) => {
-    const merged = { ...tokens, ...newTokens };
-    secureWriteFile(tokenPath, JSON.stringify(merged, null, 2));
+    if (!existsSync(tokenPath)) return;
+    // A reauth from another session replaces the refresh token; keep theirs.
+    const onDisk = JSON.parse(readFileSync(tokenPath, "utf-8"));
+    if (onDisk.refresh_token !== current.refresh_token) return;
+    current = { ...onDisk, ...newTokens };
+    secureWriteFile(tokenPath, JSON.stringify(current, null, 2));
   });
 
   // Lazy require() to avoid loading all 300+ googleapis services at startup

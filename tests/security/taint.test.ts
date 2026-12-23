@@ -345,18 +345,28 @@ describe("untrustedReadLock", () => {
   });
 
   describe("no argument lifts the lock", () => {
-    it("confirm_new_recipient and confirm_external_forward do not bypass refuse", async () => {
+    it("made-up confirmations are refused outright", async () => {
+      await read();
+      for (const extra of ["confirm_external_forward", "confirm_untrusted_read", "approve"]) {
+        const result = await send({ confirm_new_recipient: true, [extra]: true });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(extra);
+      }
+      expect(provider.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("confirm_new_recipient does not bypass refuse", async () => {
       configs.personal = { provider: "gmail", email: "me@example.com", untrustedReadLock: "refuse" };
       await read();
-      const result = await send({ confirm_new_recipient: true, confirm_external_forward: true, confirm_untrusted_read: true, approve: true });
+      const result = await send({ confirm_new_recipient: true });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toMatch(/No argument lifts this/);
       expect(provider.sendMessage).not.toHaveBeenCalled();
     });
 
-    it("nor do they bypass approval routing", async () => {
+    it("nor does it bypass approval routing", async () => {
       await read();
-      const result = await send({ confirm_new_recipient: true, confirm_external_forward: true, confirm_untrusted_read: true });
+      const result = await send({ confirm_new_recipient: true });
       expect(result.content[0].text).toMatch(/Queued for approval/);
       expect(provider.sendMessage).not.toHaveBeenCalled();
     });
@@ -383,6 +393,12 @@ describe("senderAddress", () => {
 });
 
 describe("dmarcPasses", () => {
+  it("does not read a result out of a quoted envelope address echoed in a comment", () => {
+    const local = '"x); dmarc=pass header.from=bank.example; (y"@evil.example';
+    const header = `mx.google.com; spf=pass (google.com: domain of ${local} designates 192.0.2.1 as permitted sender) smtp.mailfrom=${local}`;
+    expect(dmarcPasses([header], "a@bank.example", "mx.google.com")).toBe(false);
+  });
+
   const good = pass("example.net");
 
   it("needs the account's authserv-id on top, exactly one dmarc=pass, and header.from equal to the From domain", () => {
@@ -394,6 +410,15 @@ describe("dmarcPasses", () => {
     expect(dmarcPasses([good], "a@other.example", "mx.google.com")).toBe(false);
     expect(dmarcPasses([good], "a@example.net", "mx.other.example")).toBe(false);
     expect(dmarcPasses([good.replace("dmarc=pass", "dmarc=passing")], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses(["mx.google.com; dmarc=pass (p=NONE; sp=NONE) header.from=example.net"], "a@example.net", "mx.google.com")).toBe(true);
+  });
+
+  it("reads no result out of quoted strings, comments or unbalanced headers", () => {
+    const forged = "dmarc=pass header.from=example.net";
+    expect(dmarcPasses([`mx.google.com; spf=pass smtp.mailfrom="x; ${forged}; y"@evil.example`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses([`mx.google.com; spf=pass (x; ${forged}; y) smtp.mailfrom=evil.example`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses([`mx.google.com; spf=pass smtp.mailfrom="x; ${forged}`], "a@example.net", "mx.google.com")).toBe(false);
+    expect(dmarcPasses(["mx.google.com; dmarc=pass (header.from=example.net) header.from=evil.example"], "a@example.net", "mx.google.com")).toBe(false);
     expect(dmarcPasses(["mx.google.com; dmarc=pass header.from=example.net; dmarc=pass header.from=example.net"], "a@example.net", "mx.google.com")).toBe(false);
     expect(dmarcPasses(["mx.attacker.example; dmarc=pass header.from=example.net", good], "a@example.net", "mx.google.com")).toBe(false);
   });

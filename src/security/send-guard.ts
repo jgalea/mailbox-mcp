@@ -1,6 +1,6 @@
 import type { AccountConfig } from "../accounts.js";
-import type { MailProvider } from "../providers/interface.js";
-import { extractAddress, strictAddress } from "../providers/headers.js";
+import type { EmailMessage, MailProvider } from "../providers/interface.js";
+import { extractAddress, replyAddressList, replyAllRecipients, strictAddress } from "../providers/headers.js";
 import { hasSentTo, sendsInLastDay } from "../sendlog.js";
 
 export const DEFAULT_DAILY_SEND_LIMIT = 100;
@@ -13,6 +13,8 @@ export interface OutgoingCheck {
   recipients: string[];
   /** Addresses that came from a message the account already received (reply targets). They skip the new-recipient check. */
   knownRecipients?: string[];
+  /** Marks a known recipient as untrusted text: whoever wrote that message chose it. */
+  fenceKnown?: (recipient: string) => string;
   confirmNewRecipient?: boolean;
   isForward?: boolean;
   confirmExternalForward?: boolean;
@@ -54,18 +56,20 @@ async function isKnownRecipient(check: OutgoingCheck, address: string): Promise<
 // send_template, create_draft) runs through here.
 export async function checkOutgoing(check: OutgoingCheck): Promise<string | null> {
   const recipients = check.recipients.map((r) => r.trim()).filter(Boolean);
+  const received = new Set((check.knownRecipients ?? []).map((r) => r.trim()));
+  const show = (r: string, text = r) => (received.has(r) && check.fenceKnown ? check.fenceKnown(text) : text);
   // A value like "boss@example.com, leak@attacker.example" or two angle
   // groups would be checked as its first address and delivered to both, so
   // every recipient has to be one plain address before anything else runs.
   const malformed = recipients.filter((r) => strictAddress(r) === null);
   if (malformed.length > 0) {
-    return `Refused: each recipient must be a single plain address (user@example.com or Name <user@example.com>, one per entry). Not accepted: ${malformed.join(" | ")}.`;
+    return `Refused: each recipient must be a single plain address (user@example.com or Name <user@example.com>, one per entry). Not accepted: ${malformed.map((r) => show(r)).join(" | ")}.`;
   }
   const allowlist = check.config?.allowedRecipients;
   if (allowlist && allowlist.length > 0) {
     const blocked = recipients.filter((r) => !isAllowedRecipient(r, allowlist));
     if (blocked.length > 0) {
-      return `Refused: account "${check.account}" may only send to its configured allowlist (${allowlist.join(", ")}). Not allowed: ${blocked.map(extractAddress).join(", ")}. The allowlist is set in accounts.json and cannot be changed from here.`;
+      return `Refused: account "${check.account}" may only send to its configured allowlist (${allowlist.join(", ")}). Not allowed: ${blocked.map((r) => show(r, extractAddress(r))).join(", ")}. The allowlist is set in accounts.json and cannot be changed from here.`;
     }
   }
 
@@ -96,10 +100,34 @@ export async function checkOutgoing(check: OutgoingCheck): Promise<string | null
 
   if (problems.length > 0) return `Refused: ${problems.join(" Also: ")}`;
 
-  const limit = check.config?.dailySendLimit ?? DEFAULT_DAILY_SEND_LIMIT;
-  const sent = sendsInLastDay(check.account);
-  if (sent >= limit) {
-    return `Daily send limit reached: ${sent} messages sent from "${check.account}" in the last 24 hours (limit ${limit}, configurable per account via dailySendLimit in accounts.json).`;
-  }
-  return null;
+  return dailyCapError(check.account, check.config);
+}
+
+const inFlight = new Map<string, number>();
+
+function dailyCapError(account: string, config: AccountConfig | undefined): string | null {
+  const limit = config?.dailySendLimit ?? DEFAULT_DAILY_SEND_LIMIT;
+  const sent = sendsInLastDay(account) + (inFlight.get(account) ?? 0);
+  if (sent < limit) return null;
+  return `Daily send limit reached: ${sent} messages sent from "${account}" in the last 24 hours (limit ${limit}, configurable per account via dailySendLimit in accounts.json).`;
+}
+
+// checkOutgoing reads the count before anything is sent, so parallel sends all
+// pass it. This checks again and takes the slot in one synchronous step, right
+// before the provider call. Returns the refusal, or a function that gives the
+// slot back once the send was recorded or failed.
+export function reserveDailySlot(account: string, config: AccountConfig | undefined): string | (() => void) {
+  const error = dailyCapError(account, config);
+  if (error) return error;
+  inFlight.set(account, (inFlight.get(account) ?? 0) + 1);
+  return () => { inFlight.set(account, inFlight.get(account)! - 1); };
+}
+
+// The To and Cc a reply will go to, before any extra cc/bcc: what the guards
+// check, what a draft or queue entry shows, and what the provider derives.
+export async function replyRecipients(provider: MailProvider, config: AccountConfig | undefined, original: EmailMessage, replyAll: boolean, from?: string): Promise<{ to: string[]; cc: string[] }> {
+  const replyAddress = original.replyTo || original.from;
+  if (!replyAll) return { to: replyAddressList(replyAddress), cc: [] };
+  const own = await provider.ownAddresses?.().catch(() => undefined) ?? [config?.email];
+  return replyAllRecipients(replyAddress, original.to, original.cc, [...own, from].filter((a): a is string => !!a));
 }

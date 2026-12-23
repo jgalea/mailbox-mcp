@@ -157,7 +157,50 @@ export function getAllToolDefinitions(): Tool[] {
 }
 
 export function sanitizeErrorMessage(message: string, redactTokens: (s: string) => string): string {
-  return redactTokens(message).replace(/\/[^\s:,'"]+\//g, "[path]/");
+  // Only a slash that starts a token is a path; "Clients/Acme/2026" is a label name.
+  return redactTokens(message).replace(/(?<=^|[\s'"`([{<=:,])\/[^\s:,'"]+\//g, "[path]/");
+}
+
+export function isAuthOrConnectionError(err: any): boolean {
+  const code = err?.code ?? err?.response?.status;
+  if (code === 401 || code === 403) return true;
+  const codeStr = typeof err?.code === "string" ? err.code : "";
+  if (codeStr === "NoConnection" || codeStr === "ECONNRESET" || codeStr === "EPIPE") return true;
+  const msg = String(err?.message ?? "");
+  return msg.includes("invalid_grant")
+    || msg.includes("Token has been expired")
+    || msg.includes("Invalid Credentials");
+}
+
+const isType = (value: unknown, type: string): boolean =>
+  type === "array" ? Array.isArray(value) : type === "object" ? typeof value === "object" && !Array.isArray(value) : typeof value === type;
+
+// The SDK does not check arguments against inputSchema.
+function checkArgs(tool: Tool, args: Record<string, unknown>): { args: Record<string, unknown> } | { error: string } {
+  const properties = (tool.inputSchema.properties ?? {}) as Record<string, { type: string; items?: { type: string }; enum?: string[] }>;
+  const unknown = Object.keys(args).filter((key) => !Object.hasOwn(properties, key));
+  if (unknown.length > 0) {
+    return { error: `Unknown parameter "${unknown.join('", "')}" for ${tool.name}. Valid parameters: ${Object.keys(properties).join(", ") || "none"}.` };
+  }
+  const present = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null && value !== undefined));
+  for (const name of (tool.inputSchema.required ?? []) as string[]) {
+    if (!Object.hasOwn(present, name)) return { error: `Missing required parameter "${name}" (${properties[name].type}) for ${tool.name}.` };
+  }
+  for (const [name, value] of Object.entries(present)) {
+    const { type, items, enum: allowed } = properties[name];
+    const itemType = items?.type;
+    if (!isType(value, type) || (itemType && !(value as unknown[]).every((item) => isType(item, itemType)))) {
+      return { error: `Parameter "${name}" of ${tool.name} must be of type ${type}${itemType ? ` of ${itemType} items` : ""}.` };
+    }
+    if (allowed && !allowed.includes(value as string)) {
+      return { error: `Parameter "${name}" of ${tool.name} must be ${allowed.map((v) => `"${v}"`).join(" or ")}.` };
+    }
+  }
+  // An empty query matches the whole mailbox.
+  if ((tool.name === "bulk_trash" || tool.name === "bulk_modify") && !(present.query as string).trim()) {
+    return { error: `Parameter "query" of ${tool.name} must not be empty.` };
+  }
+  return { args: present };
 }
 
 export function lookupAccount(ctx: ToolContext, alias: string): AccountConfig | undefined {
@@ -177,10 +220,18 @@ export function readOnlyRefusal(alias: string): ToolResult {
 
 export async function handleToolCall(
   name: string,
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   input: ToolContextInput
 ): Promise<ToolResult> {
-  const ctx: ToolContext = { ...input, fence: input.fence ?? new ResponseFence() };
+  const used = new Set<string>();
+  const ctx: ToolContext = {
+    ...input,
+    getProvider: (alias) => {
+      used.add(alias);
+      return input.getProvider(alias);
+    },
+    fence: input.fence ?? new ResponseFence(),
+  };
   const tool = tools.find((t) => t.definition.name === name);
   if (!tool) {
     return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
@@ -196,6 +247,10 @@ export async function handleToolCall(
   }
   const profile = activeProfile();
   if (!isAllowedByProfile(name, profile)) return profileRefusal(name, profile);
+
+  const checked = checkArgs(tool.definition, rawArgs);
+  if ("error" in checked) return { content: [{ type: "text", text: checked.error }], isError: true };
+  const { args } = checked;
 
   const alias = typeof args.account === "string" ? args.account : undefined;
   if (alias && tool.definition.annotations?.readOnlyHint !== true && lookupAccount(ctx, alias)?.readOnly) {
@@ -219,6 +274,7 @@ export async function handleToolCall(
   try {
     result = await tool.handler(args, ctx);
   } catch (error) {
+    if (isAuthOrConnectionError(error)) used.forEach((account) => ctx.clearProviderCache?.(account));
     const { redactTokens } = await import("../security/sanitize.js");
     const message = error instanceof Error ? error.message : String(error);
     return { content: [{ type: "text", text: sanitizeErrorMessage(message, redactTokens) }], isError: true };

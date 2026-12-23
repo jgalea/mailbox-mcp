@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { handleToolCall, type ToolContextInput } from "../../src/tools/registry.js";
@@ -112,12 +112,41 @@ describe("approval: external", () => {
 
     const byTool = Object.fromEntries(listPending().map((s) => [s.tool, s]));
     expect(byTool.reply_email).toMatchObject({
-      action: { kind: "reply", messageId: "msg-1", replyAll: true }, subject: "Re: Hello", body: "Thanks",
-      to: ["Sender <sender@example.net>", "me@example.com", "peer@example.org", "cc@example.org"], cc: ["extra@example.org"],
+      action: { kind: "reply", messageId: "msg-1", replyAll: true, extraCc: ["extra@example.org"] }, subject: "Re: Hello", body: "Thanks",
+      to: ["Sender <sender@example.net>", "peer@example.org"], cc: ["cc@example.org", "extra@example.org"],
     });
     expect(byTool.forward_email).toMatchObject({ action: { kind: "forward", messageId: "msg-1" }, to: ["other@example.com"], subject: "Fwd: Hello", body: "FYI" });
     expect(byTool.send_draft).toMatchObject({ action: { kind: "sendDraft", draftId: "d1", fingerprint: "fp-1" }, to: ["To <draft-to@example.com>", "draft-cc@example.org"] });
     expect(byTool.send_template).toMatchObject({ action: { kind: "send" }, to: ["x@example.org"], subject: "Welcome aboard", body: "template body" });
+  });
+
+  it("stores a relative attachment path as absolute, since approve runs elsewhere", async () => {
+    const attDir = realpathSync(mkdtempSync(join(tmpdir(), "mbx-approval-att-")));
+    writeFileSync(join(attDir, "report.pdf"), "x");
+    const cwd = process.cwd();
+    try {
+      process.chdir(attDir);
+      await handleToolCall("send_email", { account: "personal", to: ["a@example.net"], subject: "s", body: "b", attachments: ["report.pdf"] }, ctx);
+    } finally {
+      process.chdir(cwd);
+      rmSync(attDir, { recursive: true, force: true });
+    }
+    expect(listPending()[0].attachments[0].path).toBe(join(attDir, "report.pdf"));
+  });
+
+  it("a queued forward says which of the original's attachments it leaves out", async () => {
+    vi.mocked(provider.readMessage).mockResolvedValue({ ...ORIGINAL, attachments: [{ id: "1", filename: "invoice.pdf", mimeType: "application/pdf", size: 1 }] });
+    const result = await handleToolCall("forward_email", { account: "personal", message_id: "msg-1", to: ["other@example.com"] }, ctx);
+    expect(result.content[0].text).toMatch(/Queued for approval[\s\S]*1 attachment\(s\) of the original message not included: \[UNTRUSTED_FILENAME_[0-9a-f]{8}\]\ninvoice\.pdf\n/);
+    expect(listPending()[0].action).toMatchObject({ kind: "forward", omitted: ["invoice.pdf"] });
+  });
+
+  it("queueing does not use up the daily cap", async () => {
+    config.dailySendLimit = 1;
+    for (let i = 0; i < 2; i++) {
+      const result = await handleToolCall("send_email", { account: "personal", to: ["a@example.net"], subject: "s", body: "b" }, ctx);
+      expect(result.content[0].text).toMatch(/Queued for approval/);
+    }
   });
 
   it("send_draft refuses to queue when the provider cannot fingerprint the draft", async () => {

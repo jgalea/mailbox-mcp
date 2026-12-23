@@ -47,6 +47,37 @@ export function authservIdFor(config: AccountConfig): string | undefined {
   return config.authservId ?? (config.provider === "gmail" ? "mx.google.com" : undefined);
 }
 
+// Splits an Authentication-Results value on its top-level semicolons, dropping
+// comments and the contents of quoted strings: a sender controls both (an
+// envelope address may be quoted), so neither may contribute a result.
+// Unbalanced quotes or parentheses, or a quote inside a comment, make the
+// header ambiguous: null.
+function resultSegments(value: string): string[] | null {
+  let out = "";
+  let quoted = false;
+  let depth = 0;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === "\\" && (quoted || depth > 0)) i++;
+    else if (depth > 0) {
+      // A quoted envelope address echoed in a comment can hold its own ")".
+      if (ch === '"') return null;
+      depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+    }
+    else if (ch === '"') {
+      quoted = !quoted;
+      out += ch;
+    } else if (quoted) continue;
+    else if (ch === "(") {
+      depth = 1;
+      out += " ";
+    } else if (ch === ")") return null;
+    else out += ch;
+  }
+  if (quoted || depth > 0) return null;
+  return out.split(";").map((s) => s.trim()).filter(Boolean);
+}
+
 // A From header is attacker-controlled, so it only counts once the receiving
 // server has vouched for it: the topmost Authentication-Results header must
 // come from the account's own provider, carry exactly one dmarc result that
@@ -54,11 +85,11 @@ export function authservIdFor(config: AccountConfig): string | undefined {
 // ambiguous is not authenticated.
 export function dmarcPasses(results: string[] | undefined, address: string, authservId: string | undefined): boolean {
   if (!results || results.length === 0 || !authservId) return false;
-  const segments = results[0].split(";").map((s) => s.trim()).filter(Boolean);
-  if (segments.length === 0) return false;
+  const segments = resultSegments(results[0]);
+  if (!segments || segments.length === 0) return false;
   if (segments[0].split(/\s+/)[0].toLowerCase() !== authservId.toLowerCase()) return false;
   const dmarc = segments.filter((s) => /^dmarc=/i.test(s));
-  if (dmarc.length !== 1 || !/^dmarc=pass(\s|$|\()/i.test(dmarc[0])) return false;
+  if (dmarc.length !== 1 || !/^dmarc=pass(\s|$)/i.test(dmarc[0])) return false;
   const headerFrom = /\bheader\.from=([^\s;()]+)/i.exec(dmarc[0]);
   if (!headerFrom) return false;
   return headerFrom[1].toLowerCase() === address.slice(address.lastIndexOf("@") + 1).toLowerCase();

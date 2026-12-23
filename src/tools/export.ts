@@ -1,4 +1,5 @@
-import { registerTool, lookupAccount } from "./registry.js";
+import { registerTool, lookupAccount, sanitizeErrorMessage } from "./registry.js";
+import { redactTokens } from "../security/sanitize.js";
 import { markTainted } from "../security/taint.js";
 import { validateAttachmentPath } from "../security/validation.js";
 import { DEFAULT_DOWNLOAD_DIR, saveFile } from "../security/save-path.js";
@@ -51,12 +52,20 @@ registerTool(
 
     const dir = (args.save_to as string) ?? DEFAULT_DOWNLOAD_DIR;
     const written: string[] = [];
+    const failed: Array<{ id: string; error: unknown }> = [];
     for (const msg of thread.messages) {
-      const exported = await provider.exportMessage(msg.id);
-      validateAttachmentPath(exported.filename);
-      written.push(saveFile(dir, exported.filename, exported.data));
+      try {
+        const exported = await provider.exportMessage(msg.id);
+        validateAttachmentPath(exported.filename);
+        written.push(saveFile(dir, exported.filename, exported.data));
+      } catch (error) {
+        failed.push({ id: msg.id, error });
+      }
     }
-    return { content: [{ type: "text", text: `Exported ${written.length} messages from thread ${args.thread_id}:\n${written.join("\n")}` }] };
+    if (written.length === 0 && failed.length > 0) throw failed[0].error;
+    const failures = failed.map(({ id, error }) => `${id}: ${sanitizeErrorMessage(error instanceof Error ? error.message : String(error), redactTokens)}`);
+    const summary = `Exported ${written.length} messages from thread ${args.thread_id}:\n${written.join("\n")}`;
+    return { content: [{ type: "text", text: failures.length ? `${summary}\n\nFailed to export ${failures.length}:\n${failures.join("\n")}` : summary }] };
   },
   "threads"
 );

@@ -34,7 +34,7 @@ Giving a model access to a mailbox means giving it access to text written by str
 
 **Tool annotations.** All 49 tools carry MCP `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` annotations, so a client can auto-approve reads and always ask before anything that sends, deletes or changes settings.
 
-**Caps and a log.** At most 10 sends per minute and, by default, 100 per rolling 24 hours per account; the daily count is kept on disk and survives restarts. Every send through the server is recorded in `~/.mailbox-mcp/sends.jsonl` with its recipients, and every bulk label or trash operation in `transactions.jsonl` with an undo id.
+**Caps and a log.** At most 10 sends per minute and, by default, 100 per rolling 24 hours per account; the daily count is kept on disk and survives restarts. Every send through the server is recorded in `~/.mailbox-mcp/sends.jsonl` with its recipients, and every bulk label or trash operation in `transactions.jsonl` with an op id for `undo_bulk_op` (trash can be undone on Gmail).
 
 The three options below enforce limits outside the model instead of asking it to behave. All are off by default.
 
@@ -168,7 +168,7 @@ JMAP auto-discovers the API endpoint via `.well-known/jmap`. Credentials are enc
 | `bulk_modify` | Add/remove labels on every message matching a query (search-then-batch; `dry_run` supported) |
 | `bulk_trash` | Trash every message matching a query (`dry_run` supported) |
 | `list_recent_bulk_ops` | List recorded bulk operations from the transaction log |
-| `undo_bulk_op` | Reverse a recorded bulk operation against the exact ids it touched |
+| `undo_bulk_op` | Reverse a recorded bulk operation against the exact ids it touched (a `bulk_trash` on Gmail accounts) |
 | `count_unread_by_label` | Show unread message counts per label/folder |
 | `download_attachment` | Download an attachment |
 | `export_email` | Save a message as a `.eml` file |
@@ -220,7 +220,7 @@ Each entry in `~/.mailbox-mcp/accounts.json` can carry eight optional fields:
 
 | Field | Effect |
 |-------|--------|
-| `readOnly` | Every tool that isn't read-only refuses for this account with a clear error. Search, read, list and export still work. |
+| `readOnly` | Every tool that isn't read-only refuses for this account with a clear error, including the downloads and exports that write files to disk. Search, read and list still work. |
 | `draftsOnly` | `send_email`, `reply_email`, `forward_email` and `send_template` create a draft instead and say so; `send_draft` refuses. The allowlist still applies; the confirmations and daily cap don't, since nothing leaves. Takes precedence over `approval`. |
 | `allowedRecipients` | Exact addresses and `@domain` patterns (a domain pattern matches that domain only, not subdomains). Sends, replies, forwards and drafts to any other address are refused. |
 | `dailySendLimit` | Sends allowed per rolling 24 hours (default 100; `0` blocks all sending). Counted from `sends.jsonl`, so restarts don't reset it. |
@@ -254,9 +254,9 @@ printf 'id1\nid2\n' | mailbox-mcp modify <account> --add Promos --remove INBOX,U
 
 If you installed with `npx`, run `npx mailbox-mcp pending` and so on. The config directory is the same one the server uses (`MAILBOX_MCP_CONFIG_DIR`, default `~/.mailbox-mcp`), so set it the same way if you changed it.
 
-`approve` reads the confirmation from `/dev/tty` (the console input on Windows), never stdin, and refuses with a clear error when it cannot open it. That is what stops an agent with shell access from approving its own sends: its shell has no controlling terminal. What it prints is what it sends: the entry is read once into memory through a descriptor that refuses symlinks, and the file's hash is checked again right before sending. A message containing terminal escapes, bidirectional overrides or zero-width characters, which could make the screen show something other than what goes out, is refused outright. At approval time it re-runs the allowlist and daily cap against the current `accounts.json`, reloads every attachment from the path recorded at queue time and refuses if the file is gone or its size changed, records the send in `sends.jsonl` like any other, and deletes the pending file. Entries older than 7 days are refused; reject them to clean up. The pending directory is created `0700` and files `0600`.
+`approve` reads the confirmation from `/dev/tty` (the console input on Windows), never stdin, and refuses with a clear error when it cannot open it. That is what stops an agent with shell access from approving its own sends: its shell has no controlling terminal. What it prints is what it sends: the entry is read once into memory through a descriptor that refuses symlinks, and the file's hash is checked again right before sending. A message containing terminal escapes, bidirectional overrides or zero-width characters, which could make the screen show something other than what goes out, is refused outright. At approval time it re-runs the allowlist and daily cap against the current `accounts.json`, reloads every attachment from the path recorded at queue time and refuses if the file is gone or its size changed, records the send in `sends.jsonl` like any other, and deletes the pending file. The entry is claimed before it is sent, so two approvals of the same id send it once. If the connection drops partway, `pending` lists the entry as "interrupted, may already have been sent": check your Sent folder, then `reject` it. Entries older than 7 days are refused; reject them to clean up. The pending directory is created `0700` and files `0600`.
 
-For reply and forward, the queued body is your text; threading headers and the forwarded original are added by the provider at send time, as `show` says. For `send_draft` the queue holds the draft id, its recipients and a fingerprint of the draft as it was; `approve` refuses if the draft or its recipients changed since, so an `update_draft` after queueing cannot ride on an earlier review. Review the body in your mail client.
+For reply and forward, the queued body is your text; threading headers and the forwarded original are added by the provider at send time, as `show` says. A reply is refused if its recipients would now differ from the ones shown. A forward carries the original's text, and `show` lists any attachments of the original that are not included. For `send_draft` the queue holds the draft id, its recipients and a fingerprint of the draft as it was; `approve` refuses if the draft or its recipients changed since, so an `update_draft` after queueing cannot ride on an earlier review. Review the body in your mail client.
 
 If the agent runs inside Claude Code, add the approve command to the deny list in `.claude/settings.json` so even a permission prompt never offers it:
 
@@ -286,7 +286,7 @@ How "new recipient" is decided: an address is known if this server has sent to i
 |-------|-------|----------------|
 | `core` | 19 | accounts, search, read, send, reply, forward, drafts, inbox summary (~2,900 tokens) |
 | `organize` | 9 | labels, star, archive, trash, modify |
-| `bulk` | 4 | query-wide modify/trash with dry-run and undo |
+| `bulk` | 4 | query-wide modify/trash with dry-run and undo (trash undo on Gmail) |
 | `attachments` | 3 | download attachments, export `.eml` |
 | `gmail-extras` | 14 | filters, templates, signatures, vacation, unsubscribe, send-as |
 

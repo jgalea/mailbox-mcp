@@ -138,7 +138,9 @@ export class AccountManager {
     return account;
   }
 
-  addAccount(alias: string, config: AccountConfig): void {
+  // accounts.json can change under a running server, so writes start from disk.
+  assertCanAdd(alias: string, config: AccountConfig): void {
+    this.data = this.load();
     if (!ALIAS_PATTERN.test(alias)) {
       throw new Error(`Invalid alias "${alias}". Use only letters, numbers, hyphens, underscores.`);
     }
@@ -146,6 +148,10 @@ export class AccountManager {
       throw new Error(`Account "${alias}" already exists. Its address, provider and safety settings cannot be changed from here: edit accounts.json, or use reauth to refresh a Gmail token.`);
     }
     validateGuards(config);
+  }
+
+  addAccount(alias: string, config: AccountConfig): void {
+    this.assertCanAdd(alias, config);
     this.data.accounts[alias] = config;
     try {
       ensureDir(join(this.configDir, "accounts", alias));
@@ -157,6 +163,7 @@ export class AccountManager {
   }
 
   removeAccount(alias: string): void {
+    this.data = this.load();
     const existing = this.data.accounts[alias];
     if (!existing) {
       throw new Error(`Account "${alias}" not found`);

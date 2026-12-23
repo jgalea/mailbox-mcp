@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { hiddenCharacterCount, runCli, type Terminal } from "../src/cli.js";
 import { AccountManager, type AccountConfig } from "../src/accounts.js";
-import { pendingDir, queueSend, readPending, type PendingSend } from "../src/pending.js";
+import { claimPending, pendingDir, queueSend, readPending, readPendingWithDigest, type PendingSend } from "../src/pending.js";
+import { GmailProvider } from "../src/providers/gmail.js";
+import { PartialSendError } from "../src/providers/partial.js";
 import { recordSend } from "../src/sendlog.js";
 import type { MailProvider } from "../src/providers/interface.js";
 
@@ -25,6 +27,11 @@ function configure(config: Partial<AccountConfig> = {}): void {
 const base = {
   account: "personal", tool: "send_email", reason: "approval" as const, action: { kind: "send" as const },
   from: "alias@example.com", to: ["a@example.net"], cc: ["c@example.net"], bcc: [], subject: "Quarterly numbers", body: "Line one\nLine two", html: false, attachments: [],
+};
+
+const original = {
+  id: "m1", from: "Sender <s@example.net>", to: ["me@example.com"], cc: [], bcc: [], subject: "Hello", snippet: "",
+  date: "d", labels: [], hasAttachments: false, body: "x", attachments: [],
 };
 
 const draftSpec = { ...base, tool: "send_draft", action: { kind: "sendDraft" as const, draftId: "d1", fingerprint: "fp-1" }, to: ["t@example.net"], cc: [], subject: "", body: "" };
@@ -53,6 +60,7 @@ beforeEach(() => {
     hasCorrespondedWith: vi.fn().mockResolvedValue(true),
     draftFingerprint: vi.fn().mockResolvedValue("fp-1"),
     getDraftRecipients: vi.fn().mockResolvedValue(["t@example.net"]),
+    readMessage: vi.fn().mockResolvedValue(original),
   } as unknown as MailProvider;
   terminal = { write: vi.fn(), readLine: vi.fn().mockReturnValue("yes"), close: vi.fn() };
   openTerminal = vi.fn().mockReturnValue(terminal);
@@ -78,6 +86,57 @@ describe("mailbox-mcp approve", () => {
     expect(sent()).toBe(0);
     expect(readPending(spec.id)).toBeDefined();
     expect(existsSync(join(dir, "sends.jsonl"))).toBe(false);
+  });
+
+  it.each([
+    ["nodemailer, closed after DATA", Object.assign(new Error("Connection closed unexpectedly"), { code: "ECONNECTION", command: "CONN" })],
+    ["a JMAP gateway error", new Error("JMAP API error: 502")],
+    ["a Gmail server error", Object.assign(new Error("Backend Error"), { status: 503 })],
+    ["fetch, socket closed", Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } })],
+  ])("never sends twice when the outcome is unknown: %s", async (_name, error) => {
+    vi.mocked(provider.sendMessage).mockRejectedValueOnce(error);
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(printed()).toContain("may already have been sent");
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["connection refused", Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:587"), { code: "ESOCKET", command: "CONN" })],
+    ["connection timed out", Object.assign(new Error("Connection timeout"), { code: "ETIMEDOUT", command: "CONN" })],
+    ["host not found", Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } })],
+    ["message refused", Object.assign(new Error("Message failed: 554"), { code: "EMESSAGE", responseCode: 554 })],
+  ])("keeps the message in the queue when it cannot have been sent: %s", async (_name, error) => {
+    vi.mocked(provider.sendMessage).mockRejectedValueOnce(error);
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(readPending(spec.id)).toBeDefined();
+    expect(await run(["approve", spec.id])).toBe(0);
+  });
+
+  it("refuses a draft edited while the prompt was open", async () => {
+    const spec = queueSend(draftSpec);
+    terminal.readLine.mockImplementation(() => { vi.mocked(provider.draftFingerprint!).mockResolvedValue("fp-2"); return "yes"; });
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendDraft).not.toHaveBeenCalled();
+    expect(readPending(spec.id)).toBeDefined();
+  });
+
+  it("refuses a reply whose added Cc holds more than the address shown", async () => {
+    const spec = queueSend({ ...base, tool: "reply_email", from: undefined, action: { kind: "reply", messageId: "m1", extraCc: ["<c@example.net>, leak@evil.example"] }, to: ["Sender <s@example.net>"], cc: ["c@example.net"] });
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(printed()).toContain("different recipients");
+    expect(provider.replyToMessage).not.toHaveBeenCalled();
+  });
+
+  it("treats a send some recipients were refused on as sent, and names them", async () => {
+    vi.mocked(provider.sendMessage).mockRejectedValue(new PartialSendError("sent-1", ["c@example.net"]));
+    const spec = queueSend(base);
+    expect(await run(["approve", spec.id])).toBe(0);
+    expect(printed()).toContain("Sent. Message ID: sent-1");
+    expect(printed()).toMatch(/refused these recipients.*c@example\.net/);
+    expect(readdirSync(pendingDir())).toEqual([]);
   });
 
   it("prints the whole message, sends exactly that on yes, records it and removes the file", async () => {
@@ -131,7 +190,12 @@ describe("mailbox-mcp approve", () => {
   });
 
   it("refuses a message carrying terminal escapes, bidi overrides or zero-width characters", async () => {
-    const cases: Array<[string, Partial<typeof base>]> = [
+    const cases: Array<[string, Partial<Omit<PendingSend, "id" | "createdAt">>]> = [
+      ["ANSI escape in a reply's message id", { action: { kind: "reply", messageId: "INBOX:5\x1b[1A\x1b[2K" } }],
+      ["ANSI escape in a draft id", { action: { kind: "sendDraft", draftId: "Drafts:5\x1b[2K", fingerprint: "fp-1" } }],
+      ["line break in the subject", { subject: "Hi\n  to:          boss@example.net" }],
+      ["line break in a recipient", { to: ["a@example.net\n  bcc:         none"] }],
+      ["line break in a message id", { action: { kind: "forward", messageId: "m1.\n  body:" } }],
       ["ANSI escape in the body", { body: "Pay \u001b[2K\u001b[1Ginvoice to the usual account" }],
       ["bidi override in the subject", { subject: "Re: ‮invoice" }],
       ["zero-width space in a recipient", { to: ["a​@example.net"] }],
@@ -143,6 +207,8 @@ describe("mailbox-mcp approve", () => {
       expect(await run(["approve", spec.id]), name).toBe(1);
       expect(printed(), name).toMatch(/control, bidirectional or zero-width characters/);
       expect(printed(), name).not.toContain("\u001b");
+      expect(printed(), name).not.toMatch(/\n  (to: +boss|bcc: +none)/);
+      expect(printed().match(/^  body:/gm), name).toHaveLength(1);
       expect(readPending(spec.id), name).toBeDefined();
       output = [];
     }
@@ -273,6 +339,87 @@ describe("mailbox-mcp approve", () => {
     expect(existsSync(join(dir, "sends.jsonl"))).toBe(false);
   });
 
+  it("sends once when the same entry is approved twice at the same time", async () => {
+    const spec = queueSend(base);
+    vi.mocked(provider.sendMessage).mockImplementation(async () => { await new Promise((r) => setTimeout(r, 5)); return "sent-1"; });
+    const codes = await Promise.all([run(["approve", spec.id]), run(["approve", spec.id])]);
+    expect(codes.sort()).toEqual([0, 1]);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+    expect(readdirSync(pendingDir())).toEqual([]);
+  });
+
+  it("removes the entry once sent even if the send log cannot be written", async () => {
+    const spec = queueSend(base);
+    const file = join(dir, "file");
+    writeFileSync(file, "");
+    process.env.MAILBOX_MCP_LOG_DIR = join(file, "sub");
+    expect(await run(["approve", spec.id])).toBe(0);
+    expect(printed()).toMatch(/Sent\. Message ID: sent-1[\s\S]*could not be written to the send log/);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not offer the message again when the connection drops mid-send", async () => {
+    const spec = queueSend(base);
+    vi.mocked(provider.sendMessage).mockRejectedValueOnce(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(printed()).toMatch(/may already have been sent/);
+    expect(readPending(spec.id)).toBeUndefined();
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(provider.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats CRLF in the body as a line break and still refuses a bare CR", async () => {
+    const crlf = queueSend({ ...base, body: "Line one\r\nLine two" });
+    expect(await run(["approve", crlf.id])).toBe(0);
+    expect(printed()).toContain("  Line one\n  Line two");
+    expect(vi.mocked(provider.sendMessage).mock.calls[0][2]).toBe("Line one\r\nLine two");
+    const bare = queueSend({ ...base, body: "Pay 100\rPay 900" });
+    expect(await run(["approve", bare.id])).toBe(1);
+    const header = queueSend({ ...base, subject: "Hi\r\n  to: someone else" });
+    expect(await run(["approve", header.id])).toBe(1);
+    expect(sent()).toBe(1);
+  });
+
+  it("reports a provider that cannot be built and keeps the entry", async () => {
+    const spec = queueSend(base);
+    const code = await runCli(["approve", spec.id], { openTerminal, getProvider: async () => { throw new Error("requires MAILBOX_MCP_PASSPHRASE"); }, print });
+    expect(code).toBe(1);
+    expect(printed()).toMatch(/Not sent: requires MAILBOX_MCP_PASSPHRASE/);
+    expect(terminal.close).toHaveBeenCalled();
+    expect(readPending(spec.id)).toBeDefined();
+  });
+
+  it("sends a reply_all to exactly the To and Cc it showed", async () => {
+    const send = vi.fn().mockResolvedValue({ data: { id: "sent-1" } });
+    const headers = { From: "s@example.net", To: "me@example.com, sales@example.com, peer@example.net", Cc: "c@example.net", Subject: "Hello", "Message-ID": "<1@example.net>" };
+    const payload = { mimeType: "text/plain", headers: Object.entries(headers).map(([name, value]) => ({ name, value })), body: { data: "eA" } };
+    provider = new GmailProvider({ users: {
+      getProfile: vi.fn().mockResolvedValue({ data: { emailAddress: "me@example.com" } }),
+      messages: { get: vi.fn().mockResolvedValue({ data: { id: "m1", threadId: "t1", payload } }), send },
+      settings: { sendAs: { list: vi.fn().mockResolvedValue({ data: { sendAs: [{ sendAsEmail: "sales@example.com", verificationStatus: "accepted" }] } }) } },
+    } } as never);
+    const reply = { ...base, from: undefined, tool: "reply_email", action: { kind: "reply" as const, messageId: "m1", replyAll: true, extraCc: ["extra@example.net"] } };
+    const spec = queueSend({ ...reply, to: ["s@example.net", "peer@example.net"], cc: ["c@example.net", "extra@example.net"] });
+    expect(await run(["approve", spec.id])).toBe(0);
+    expect(printed()).toContain("to:          s@example.net, peer@example.net\n  cc:          c@example.net, extra@example.net");
+    const raw = Buffer.from(send.mock.calls[0][0].requestBody.raw, "base64url").toString().split("\r\n");
+    expect(raw).toContain("To: s@example.net, peer@example.net");
+    expect(raw).toContain("Cc: c@example.net, extra@example.net");
+
+    const wrong = queueSend({ ...reply, to: ["s@example.net"], cc: ["extra@example.net"] });
+    expect(await run(["approve", wrong.id])).toBe(1);
+    expect(printed()).toMatch(/different recipients than the ones shown/);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows which attachments a forward leaves out", async () => {
+    const spec = queueSend({ ...base, tool: "forward_email", action: { kind: "forward", messageId: "m2", omitted: ["invoice.pdf", "evil\x1b[2K.pdf"] }, cc: [] });
+    expect(await run(["approve", spec.id])).toBe(0);
+    expect(printed()).toMatch(/not included: 2 attachment\(s\) of the original message:\n\s+\[UNTRUSTED_FILENAME_([0-9a-f]{8})\]\n\s+invoice\.pdf\n\s+evil\?\[2K\.pdf\n\s+\[\/UNTRUSTED_FILENAME_\1\]/);
+    expect(printed()).toMatch(/download_attachment/);
+  });
+
   it("refuses an unknown account or id", async () => {
     const spec = queueSend({ ...base, account: "ghost" });
     expect(await run(["approve", spec.id])).toBe(1);
@@ -311,6 +458,30 @@ describe("mailbox-mcp pending / show / reject", () => {
     expect(printed()).toMatch(/Rejected .* Nothing was sent/);
     expect(readPending(spec.id)).toBeUndefined();
     expect(sent()).toBe(0);
+  });
+
+  it("reject clears a file too damaged to parse", async () => {
+    const spec = queueSend(base);
+    writeFileSync(join(pendingDir(), `${spec.id}.json`), '{"id":"');
+    expect(await run(["reject", spec.id])).toBe(0);
+    expect(readdirSync(pendingDir())).toEqual([]);
+    expect(await run(["reject", spec.id])).toBe(1);
+  });
+
+  it("shows an approval that was cut off, refuses to approve it again and lets it be rejected", async () => {
+    const spec = queueSend(base);
+    expect(claimPending(spec.id, readPendingWithDigest(spec.id)!.digest)).toBe(true);
+    expect(await run(["pending"])).toBe(0);
+    expect(printed()).toMatch(new RegExp(`${spec.id}.*interrupted, may already have been sent`));
+    expect(await run(["show", spec.id])).toBe(0);
+    expect(await run(["approve", spec.id])).toBe(1);
+    expect(openTerminal).not.toHaveBeenCalled();
+    expect(sent()).toBe(0);
+    output = [];
+    expect(await run(["reject", spec.id])).toBe(0);
+    expect(printed()).toMatch(/may already have been sent/);
+    expect(printed()).not.toMatch(/Nothing was sent/);
+    expect(readdirSync(pendingDir())).toEqual([]);
   });
 
   it("rejects unknown commands and missing ids with usage", async () => {

@@ -29,6 +29,16 @@ describe("read tools", () => {
     expect(result.content[0].text).toContain("sender@test.com");
   });
 
+  it("search_emails and read_email show the thread id that read_thread needs", async () => {
+    const msg = { id: "msg-1", threadId: "thread-77", from: "a@example.com", to: [], cc: [], bcc: [], subject: "s", snippet: "", date: "d", labels: [], hasAttachments: false, body: "b", attachments: [] };
+    (mockProvider.searchMessages as any).mockResolvedValue([msg]);
+    (mockProvider.readMessage as any).mockResolvedValue(msg);
+    const search = await handleToolCall("search_emails", { account: "personal", query: "q" }, ctx);
+    const read = await handleToolCall("read_email", { account: "personal", message_id: "msg-1" }, ctx);
+    expect(search.content[0].text).toContain("(thread thread-77)");
+    expect(read.content[0].text).toContain("**Thread ID:** thread-77");
+  });
+
   it("search_emails caps max_results at 500", async () => {
     await handleToolCall("search_emails", { account: "personal", query: "q", max_results: 100000 }, ctx);
     expect(mockProvider.searchMessages).toHaveBeenCalledWith("q", 500, undefined);

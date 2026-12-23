@@ -6,6 +6,9 @@ import { AccountManager } from "../../src/accounts.js";
 import { handleToolCall, type ToolContext } from "../../src/tools/registry.js";
 import "../../src/tools/account.js";
 
+const oauth = vi.hoisted(() => vi.fn());
+vi.mock("../../src/auth/gmail-oauth.js", () => ({ authenticateGmail: oauth, getGmailClient: vi.fn() }));
+
 describe("account tools", () => {
   let tempDir: string;
   let ctx: ToolContext;
@@ -41,7 +44,7 @@ describe("account tools", () => {
     expect(result.content[0].text).not.toContain("read-only");
   });
 
-  it("authenticate accepts approval and untrusted_read_lock and ignores other values", async () => {
+  it("authenticate accepts approval and untrusted_read_lock and refuses other values", async () => {
     process.env.MAILBOX_MCP_PASSPHRASE = "test-passphrase";
     try {
       const imap = { provider: "imap", host: "imap.example.com", smtpHost: "smtp.example.com", username: "u", password: "p" };
@@ -49,11 +52,13 @@ describe("account tools", () => {
       expect(ok.isError).toBeUndefined();
       expect(ctx.accountManager.getAccount("gated")).toMatchObject({ approval: "external", untrustedReadLock: "approval" });
 
-      const loose = await handleToolCall("authenticate", { ...imap, alias: "plain", email: "p@example.com", approval: "none", untrusted_read_lock: "maybe" }, ctx);
-      expect(loose.isError).toBeUndefined();
-      const plain = ctx.accountManager.getAccount("plain");
-      expect(plain.approval).toBeUndefined();
-      expect(plain.untrustedReadLock).toBeUndefined();
+      // Dropping a misspelt guard would create the account without it.
+      for (const [guard, expected] of [[{ approval: "External" }, 'must be "external"'], [{ untrusted_read_lock: "Refuse" }, 'must be "approval" or "refuse"']] as const) {
+        const res = await handleToolCall("authenticate", { ...imap, ...guard, alias: "plain", email: "p@example.com" }, ctx);
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toContain(expected);
+        expect(ctx.accountManager.listAccounts()).not.toHaveProperty("plain");
+      }
     } finally {
       delete process.env.MAILBOX_MCP_PASSPHRASE;
     }
@@ -84,7 +89,13 @@ describe("account tools", () => {
     process.env.MAILBOX_MCP_PASSPHRASE = "test-passphrase";
     try {
       const imap = { provider: "imap", host: "imap.example.com", smtpHost: "smtp.example.com", username: "u", password: "p" };
-      const result = await handleToolCall("authenticate", { ...imap, alias: "fresh", email: "f@example.com", trusted_senders: ["anyone@attacker.example"], trustedSenders: ["anyone@attacker.example"], authserv_id: "mx.attacker.example", authservId: "mx.attacker.example" }, ctx);
+      const fresh = { ...imap, alias: "fresh", email: "f@example.com" };
+      for (const extra of [{ trusted_senders: ["anyone@attacker.example"] }, { trustedSenders: ["anyone@attacker.example"] }, { authserv_id: "mx.attacker.example" }, { authservId: "mx.attacker.example" }]) {
+        const refused = await handleToolCall("authenticate", { ...fresh, ...extra }, ctx);
+        expect(refused.content[0].text).toContain(`Unknown parameter "${Object.keys(extra)[0]}"`);
+      }
+      expect(ctx.accountManager.listAccounts()).toEqual({});
+      const result = await handleToolCall("authenticate", fresh, ctx);
       expect(result.isError).toBeUndefined();
       expect(ctx.accountManager.getAccount("fresh")).toEqual({ provider: "imap", email: "f@example.com", host: "imap.example.com", port: 993, smtpHost: "smtp.example.com", smtpPort: 587 });
     } finally {
@@ -94,6 +105,31 @@ describe("account tools", () => {
     const listed = await handleToolCall("list_accounts", {}, ctx);
     expect(listed.content[0].text).toContain("trusted senders: boss@example.org, @partner.example");
     expect(listed.content[0].text).toContain("authserv-id: mx.example.com");
+  });
+
+  it("authenticate refuses a safety setting of the wrong type instead of saving an unguarded account", async () => {
+    const result = await handleToolCall("authenticate", { alias: "work", provider: "gmail", email: "w@example.com", read_only: "true", allowed_recipients: "@example.com" }, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('"read_only" of authenticate must be of type boolean');
+    expect(ctx.accountManager.listAccounts()).toEqual({});
+  });
+
+  it("a Gmail sign-in that fails leaves no account behind, so authenticate can be retried", async () => {
+    const args = { alias: "p", provider: "gmail", email: "p@example.com" };
+    oauth.mockRejectedValueOnce(new Error("OAuth error: access_denied"));
+    expect((await handleToolCall("authenticate", args, ctx)).isError).toBe(true);
+    expect(ctx.accountManager.listAccounts()).toEqual({});
+    oauth.mockResolvedValue(undefined);
+    expect((await handleToolCall("authenticate", args, ctx)).content[0].text).toContain("authenticated successfully");
+    expect(ctx.accountManager.getAccount("p")).toEqual({ provider: "gmail", email: "p@example.com" });
+  });
+
+  it("reauth on a guarded non-Gmail account points at remove and re-add, not at authenticate alone", async () => {
+    ctx.accountManager.addAccount("w", { provider: "imap", email: "w@example.com", host: "imap.example.com", port: 993, smtpHost: "smtp.example.com", smtpPort: 587, draftsOnly: true });
+    const text = (await handleToolCall("reauth", { alias: "w" }, ctx)).content[0].text;
+    expect(text).toContain("remove it with remove_account and add it again");
+    expect(text).toContain("editing accounts.json");
+    expect(text).not.toContain("re-run authenticate");
   });
 
   it("remove_account refuses for an account with any guard set", async () => {

@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createRequire } from "node:module";
+import { createTransport } from "nodemailer";
 import { ImapProvider } from "../../src/providers/imap.js";
+import { checkOutgoing } from "../../src/security/send-guard.js";
 
 function createMockImapClient() {
   return {
@@ -585,7 +588,7 @@ describe("ImapProvider", () => {
     });
 
     await expect(provider.downloadAttachment("INBOX:12", "missing.pdf"))
-      .rejects.toThrow(/not found.*real\.pdf/i);
+      .rejects.toMatchObject({ message: 'Attachment "missing.pdf" not found.', available: ["real.pdf"] });
   });
 
   // Regression for #15: non-ASCII queries that return empty from the server
@@ -682,5 +685,310 @@ describe("ImapProvider untrusted-read lock support", () => {
     mockImap.fetchOne.mockResolvedValueOnce(msg(100, "Hello"));
     expect(await provider.draftFingerprint("Drafts:7")).not.toBe(base);
     expect(mockImap.fetchOne).toHaveBeenLastCalledWith(7, { envelope: true, size: true, uid: true }, { uid: true });
+  });
+});
+
+const require = createRequire(import.meta.url);
+const { ImapFlow } = require("imapflow");
+const { parser } = require("../../node_modules/imapflow/lib/handler/imap-handler.js");
+
+const BYE = { release: () => {} };
+
+function fakeImap(over: Record<string, any> = {}) {
+  return {
+    search: vi.fn(), fetch: vi.fn(), fetchOne: vi.fn(), fetchAll: vi.fn(), download: vi.fn(),
+    messageDelete: vi.fn().mockResolvedValue(true), messageFlagsAdd: vi.fn().mockResolvedValue(true),
+    messageFlagsRemove: vi.fn().mockResolvedValue(true), messageMove: vi.fn().mockResolvedValue({}),
+    list: vi.fn().mockResolvedValue([
+      { path: "INBOX", specialUse: "\\Inbox" }, { path: "Drafts", specialUse: "\\Drafts" }, { path: "Trash", specialUse: "\\Trash" },
+    ]),
+    append: vi.fn(), getMailboxLock: vi.fn().mockResolvedValue(BYE), mailbox: { exists: 0 },
+    ...over,
+  } as any;
+}
+const smtpMock = () => ({ sendMail: vi.fn().mockResolvedValue({ messageId: "<sent@example.com>" }) }) as any;
+const make = (imap: any, smtp: any = smtpMock()) => new ImapProvider(imap, smtp, "me@example.com");
+const streamOf = (data: string | Buffer) => (async function* () { yield Buffer.from(data as any); })();
+const env = (o: any = {}) => ({
+  from: [{ name: "", address: "a@example.com" }], to: [{ name: "", address: "me@example.com" }],
+  subject: "s", date: new Date("2026-12-23T10:00:00Z"), messageId: "<m@example.com>", ...o,
+});
+
+interface FakeMsg { uid: number; subject?: string; date?: string }
+
+// The real installed ImapFlow with only the wire (exec) faked. Untagged lines go
+// through imapflow's own parser, so ordering, parsing and error handling are the library's.
+async function realImapFlow(msgs: FakeMsg[], opts: { caps?: string[]; fail?: string[]; searchUids?: number[] } = {}) {
+  const client: any = new ImapFlow({ host: "127.0.0.1", port: 1, logger: false, disableAutoIdle: true });
+  client.socket = { destroyed: false };
+  client.usable = true;
+  client.state = client.states.SELECTED;
+  client.capabilities = new Map((opts.caps ?? []).map((c) => [c, true]));
+  client.mailbox = { path: "INBOX", exists: msgs.length, uidValidity: 1n, flags: new Set(), permanentFlags: new Set(["\\*"]) };
+  client.getMailboxLock = async () => BYE;
+  client.list = async () => [{ path: "INBOX", specialUse: "\\Inbox" }];
+  const commands: string[] = [];
+  client.exec = async (command: string, attributes: any[], o: any) => {
+    commands.push(command);
+    if (opts.fail?.includes(command)) {
+      const err: any = new Error("Command failed");
+      err.responseStatus = "NO";
+      err.response = await parser("A1 NO [TRYCREATE] failed");
+      throw err;
+    }
+    if (command.endsWith("SEARCH")) {
+      await o.untagged.SEARCH(await parser("* SEARCH " + (opts.searchUids ?? msgs.map((m) => m.uid)).join(" ")));
+    }
+    if (command.endsWith("FETCH")) {
+      const range = String(attributes[0].value);
+      const byUid = command.startsWith("UID");
+      const wanted = (n: number) => range.split(",").some((r) => {
+        const [a, b] = r.split(":");
+        return b === undefined ? Number(a) === n : n >= Number(a) && (b === "*" || n <= Number(b));
+      });
+      for (const [i, m] of msgs.entries()) { // servers answer in mailbox order, whatever order was asked for
+        if (!wanted(byUid ? m.uid : i + 1)) continue;
+        const e = '("' + (m.date ?? "Wed, 23 Dec 2026 10:00:00 +0000") + '" "' + (m.subject ?? "s" + m.uid) + '" (("A" NIL "a" "example.com")) NIL NIL (("Me" NIL "me" "example.com")) NIL NIL NIL "<' + m.uid + '@example.com>")';
+        await o.untagged.FETCH(await parser("* " + (i + 1) + " FETCH (UID " + m.uid + " ENVELOPE " + e + ")"));
+      }
+    }
+    return { next() {}, response: await parser("A1 OK done") };
+  };
+  return { client, commands };
+}
+
+describe("ImapProvider against imapflow command handling", () => {
+  it("a permitted move resolves and issues only UID MOVE", async () => {
+    const { client, commands } = await realImapFlow([{ uid: 7 }], { caps: ["MOVE"] });
+    await make(client).archiveMessage("INBOX:7");
+    expect(commands).toEqual(["UID MOVE"]);
+  });
+  it("without MOVE, a successful COPY is followed by the delete", async () => {
+    const { client, commands } = await realImapFlow([{ uid: 7 }], { caps: ["UIDPLUS"] });
+    await make(client).archiveMessage("INBOX:7");
+    expect(commands).toEqual(["UID COPY", "UID STORE", "UID STORE", "UID EXPUNGE"]);
+  });
+  it("search returns the parsed envelope", async () => {
+    const { client } = await realImapFlow([{ uid: 5 }]);
+    expect((await make(client).searchMessages("s"))[0]).toMatchObject({ id: "INBOX:5", subject: "s5", date: "2026-12-23T10:00:00.000Z" });
+  });
+  it("the send guard accepts the same comma name once it is quoted", async () => {
+    expect(await checkOutgoing({ account: "x", config: undefined, provider: make(fakeImap()), recipients: ['"Smith, John" <john@example.com>'], knownRecipients: ["john@example.com"] })).toBeNull();
+  });
+});
+
+describe("ImapProvider moves and flag changes", () => {
+  it("does not delete the message when the server lacks MOVE and COPY to the archive fails", async () => {
+    const { client, commands } = await realImapFlow([{ uid: 7 }], { caps: ["UIDPLUS"], fail: ["UID COPY"] });
+    await make(client).archiveMessage("INBOX:7").catch(() => {});
+    expect(commands).toContain("UID COPY");
+    expect(commands.filter((c) => /STORE|EXPUNGE/.test(c))).toEqual([]);
+  });
+  it("archiveMessage rejects when the server refuses the move", async () => {
+    const { client } = await realImapFlow([{ uid: 7 }], { caps: ["MOVE"], fail: ["UID MOVE"] });
+    await expect(make(client).archiveMessage("INBOX:7")).rejects.toThrow();
+  });
+  it("trashMessages rejects when the server refuses the move", async () => {
+    const { client } = await realImapFlow([{ uid: 7 }], { caps: ["MOVE"], fail: ["UID MOVE"] });
+    await expect(make(client).trashMessages(["INBOX:7"])).rejects.toThrow();
+  });
+  it("starMessage and modifyLabels reject when the server refuses the flag change", async () => {
+    const { client } = await realImapFlow([{ uid: 7 }], { fail: ["UID STORE"] });
+    await expect(make(client).starMessage("INBOX:7", true)).rejects.toThrow(/refused to add/);
+    await expect(make(client).modifyLabels("INBOX:7", [], ["Work"])).rejects.toThrow(/refused to remove/);
+  });
+  it("trashMessages says how many were moved before a failure", async () => {
+    const imap = fakeImap({ messageMove: vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce(false) });
+    await expect(make(imap).trashMessages(["INBOX:1", "INBOX:2", "INBOX:3"])).rejects.toThrow(/1 of 3 messages had already been moved/);
+    expect(imap.messageMove).toHaveBeenCalledTimes(2);
+  });
+  it("without MOVE, a refused \\Deleted flag is reported, not treated as archived", async () => {
+    const { client, commands } = await realImapFlow([{ uid: 7 }], { caps: ["UIDPLUS"], fail: ["UID STORE"] });
+    await expect(make(client).archiveMessage("INBOX:7")).rejects.toThrow(/refused to remove the original/);
+    expect(commands).toEqual(["UID COPY", "UID STORE"]);
+  });
+  it("markRead rejects when the server refuses the flag change", async () => {
+    const { client } = await realImapFlow([{ uid: 7 }], { fail: ["UID STORE"] });
+    await expect(make(client).markRead("INBOX:7", true)).rejects.toThrow();
+  });
+});
+
+describe("ImapProvider search and listing", () => {
+  it("searchMessages surfaces a failed SEARCH instead of returning no results", async () => {
+    const { client } = await realImapFlow([{ uid: 7 }], { fail: ["UID SEARCH"] });
+    await expect(make(client).searchMessages("invoice")).rejects.toThrow();
+  });
+  it("searchMessages returns newest first", async () => {
+    const { client } = await realImapFlow([{ uid: 1 }, { uid: 5 }, { uid: 9 }]);
+    expect((await make(client).searchMessages("s")).map((m) => m.id)).toEqual(["INBOX:9", "INBOX:5", "INBOX:1"]);
+  });
+  it("inboxSummary lists recent messages newest first", async () => {
+    const { client } = await realImapFlow([{ uid: 1 }, { uid: 5 }, { uid: 9 }]);
+    expect((await make(client).inboxSummary()).recent.map((m) => m.id)).toEqual(["INBOX:9", "INBOX:5", "INBOX:1"]);
+  });
+  it("one message with an unparseable Date header does not break search", async () => {
+    const { client } = await realImapFlow([{ uid: 1 }, { uid: 5, date: "not a date" }]);
+    expect(await make(client).searchMessages("s")).toHaveLength(2);
+  });
+  it("one message with an unparseable Date header does not break inboxSummary", async () => {
+    const { client } = await realImapFlow([{ uid: 1 }, { uid: 5, date: "not a date" }]);
+    expect((await make(client).inboxSummary()).recent).toHaveLength(2);
+  });
+  it("non-ASCII fallback keeps the newest matches, not the oldest", async () => {
+    const { client } = await realImapFlow([1, 2, 3, 4].map((uid) => ({ uid, subject: "=?utf-8?B?0L/RgNC40LLQtdGC?=" })), { searchUids: [] });
+    const ids = (await make(client).searchMessages("привет", 2)).map((m) => m.id).sort();
+    expect(ids).toEqual(["INBOX:3", "INBOX:4"]);
+  });
+  it("findMessageIds without a cap returns every match", async () => {
+    const uids = Array.from({ length: 1500 }, (_, i) => i + 1);
+    const imap = fakeImap({
+      search: vi.fn().mockResolvedValue(uids),
+      fetchAll: vi.fn(async (r: number[]) => r.map((uid) => ({ uid, envelope: env() }))),
+    });
+    expect(await make(imap).findMessageIds("newsletter")).toHaveLength(1500);
+  });
+});
+
+describe("ImapProvider messagesSince", () => {
+  const box = [
+    { uid: 1, internalDate: new Date("2026-12-23T08:00:00Z"), serverDay: "2026-12-23" },
+    { uid: 2, internalDate: new Date("2026-12-23T12:00:00Z"), serverDay: "2026-12-23" },
+  ];
+  // RFC 3501 SINCE compares calendar dates only, in the server's own timezone.
+  const server = (msgs: typeof box) => fakeImap({
+    search: vi.fn(async (q: any) => msgs.filter((m) => m.serverDay >= q.since.toISOString().slice(0, 10)).map((m) => m.uid)),
+    fetchAll: vi.fn(async (r: number[]) => msgs.filter((m) => r.includes(m.uid)).map((m) => ({ ...m, envelope: env({ date: m.internalDate }) }))),
+  });
+  it("excludes messages from earlier the same day", async () => {
+    const ids = (await make(server(box)).messagesSince("2026-12-23T10:00:00Z")).map((m) => m.id);
+    expect(ids).toEqual(["INBOX:2"]);
+  });
+  it("includes a newer message whose server-local date is the previous day", async () => {
+    const late = [{ uid: 3, internalDate: new Date("2026-12-23T01:30:00Z"), serverDay: "2026-12-22" }]; // 20:30 -0500
+    const ids = (await make(server(late)).messagesSince("2026-12-23T01:00:00Z")).map((m) => m.id);
+    expect(ids).toEqual(["INBOX:3"]);
+  });
+});
+
+describe("ImapProvider drafts", () => {
+  const RAW = Buffer.from("From: me@example.com\r\nTo: a@example.com\r\nBcc: secret@example.com\r\nSubject: s\r\n\r\nhi\r\n");
+  const draftImap = (over: any = {}) => fakeImap({
+    fetchOne: vi.fn().mockResolvedValue({ uid: 9, source: RAW, envelope: env({ to: [{ address: "a@example.com" }], bcc: [{ address: "secret@example.com" }], messageId: undefined }) }),
+    ...over,
+  });
+  const captured = () => {
+    const t: any = createTransport({ streamTransport: true, buffer: true } as any); // builds the message, sends nothing
+    const out: any[] = [];
+    return { out, smtp: { sendMail: async (m: any) => { const r = await t.sendMail(m); out.push(r); return r; } } as any };
+  };
+  it("sendDraft does not disclose Bcc recipients in the transmitted message", async () => {
+    const { out, smtp } = captured();
+    await make(draftImap(), smtp).sendDraft("Drafts:9");
+    expect(out[0].envelope.to).toContain("secret@example.com");
+    expect(out[0].message.toString()).not.toContain("secret@example.com");
+  });
+  it("sendDraft returns a Message-ID that is in the transmitted message", async () => {
+    const { out, smtp } = captured();
+    const id = await make(draftImap(), smtp).sendDraft("Drafts:9");
+    expect(out[0].message.toString()).toContain(id);
+  });
+  it("sendDraft reports success when only the post-send cleanup fails", async () => {
+    const smtp = smtpMock();
+    const imap = draftImap({ messageDelete: vi.fn().mockRejectedValue(new Error("Connection not available")) });
+    const result = await make(imap, smtp).sendDraft("Drafts:9").catch((e: Error) => "threw: " + e.message);
+    expect(smtp.sendMail).toHaveBeenCalledTimes(1);
+    expect(result).toMatch(/^<.+@example\.com>$/);
+  });
+  it("sendDraft removes folded Bcc headers and leaves every other byte alone", async () => {
+    for (const eol of ["\r\n", "\n"]) {
+      const lines = (list: string[]) => Buffer.from(list.join(eol), "latin1");
+      const rest = ["Subject: caf\xe9", "Message-ID: <own@example.com>", "", "Bcc: body text \xff", ""];
+      const source = lines(["To: a@example.com", "BCC: one@example.com,", "\ttwo@example.com", "bcc : three@example.com", ...rest]);
+      const smtp = smtpMock();
+      const imap = draftImap({ fetchOne: vi.fn().mockResolvedValue({ uid: 9, source, envelope: env() }) });
+      expect(await make(imap, smtp).sendDraft("Drafts:9")).toBe("<own@example.com>");
+      expect(smtp.sendMail.mock.calls[0][0].raw).toEqual(lines(["To: a@example.com", ...rest]));
+    }
+  });
+  it("getDraftRecipients values pass the send guard", async () => {
+    const to = [{ name: "Smith, John", address: "john@example.com" }, { name: "x@example.com, Y", address: "y@example.com" }];
+    const recipients = await make(draftImap({ fetchOne: vi.fn().mockResolvedValue({ uid: 9, envelope: env({ to }) }) })).getDraftRecipients("Drafts:9");
+    expect(recipients).toEqual(['"Smith, John" <john@example.com>', "y@example.com"]);
+    expect(await checkOutgoing({ account: "x", config: undefined, provider: make(fakeImap()), recipients, knownRecipients: recipients })).toBeNull();
+  });
+  it("createDraft returns an id that sendDraft accepts", async () => {
+    const imap = draftImap({ append: vi.fn().mockResolvedValue({ destination: "Drafts", uid: 9, uidValidity: 1n }) });
+    const p = make(imap);
+    const id = await p.createDraft(["a@example.com"], "s", "hi");
+    await expect(p.sendDraft(id)).resolves.toMatch(/^<.+@example\.com>$/);
+  });
+});
+
+describe("ImapProvider reading", () => {
+  it.each(["INBOX:5\x1b[2K", "INBOX:5x", "5 6", "INBOX:"])("refuses the malformed message id %j", async (id) => {
+    await expect(make({}).readMessage(id)).rejects.toThrow(/Invalid IMAP message id/);
+  });
+
+  const reader = (bodyStructure: any, parts: Record<string, string | Buffer>, envelope: any = env()) => fakeImap({
+    fetchOne: vi.fn().mockResolvedValue({ uid: 4, envelope, bodyStructure }),
+    download: vi.fn(async (_u: any, part: string) => ({ meta: {}, content: streamOf(parts[part] ?? "") })),
+  });
+  it("sender with a comma in the display name is a recipient the send guard accepts", async () => {
+    const imap = reader({ type: "text/plain" }, { TEXT: "x" }, env({ from: [{ name: "Smith, John", address: "john@example.com" }] }));
+    const msg = await make(imap).readMessage("INBOX:4");
+    // reply_email passes readMessage().from straight to the guard
+    expect(await checkOutgoing({ account: "x", config: undefined, provider: make(imap), recipients: [msg.from], knownRecipients: [msg.from] })).toBeNull();
+  });
+  it("a display name holding an address does not add a recipient to the reply", async () => {
+    const imap = reader({ type: "text/plain" }, { TEXT: "x" }, env({ from: [{ name: "eve@evil.example, Bob", address: "bob@example.com" }] }));
+    const t: any = createTransport({ streamTransport: true, buffer: true } as any);
+    let info: any;
+    await make(imap, { sendMail: async (m: any) => (info = await t.sendMail(m)) } as any).replyToMessage("INBOX:4", "hi");
+    expect(info.envelope.to).toEqual(["bob@example.com"]);
+  });
+  it("body is the HTML body, not an inline text attachment", async () => {
+    const imap = reader({ type: "multipart/mixed", childNodes: [
+      { part: "1", type: "text/html" },
+      { part: "2", type: "text/plain", disposition: "inline", dispositionParameters: { filename: "log.txt" } },
+    ] }, { "1": "<p>Hello</p>", "2": "log line" });
+    expect((await make(imap).readMessage("INBOX:4")).body).toBe("<p>Hello</p>");
+  });
+  it("body is the outer HTML body, not the text of an attached email", async () => {
+    const imap = reader({ type: "multipart/mixed", childNodes: [
+      { part: "1", type: "text/html" },
+      { part: "2", type: "message/rfc822", disposition: "attachment", dispositionParameters: { filename: "old.eml" }, childNodes: [
+        { part: "2", type: "multipart/alternative", childNodes: [{ part: "2.1", type: "text/plain" }, { part: "2.2", type: "text/html" }] },
+      ] },
+    ] }, { "1": "<p>My cover note</p>", "2.1": "text of the attached email" });
+    expect((await make(imap).readMessage("INBOX:4")).body).toBe("<p>My cover note</p>");
+  });
+  it("a message that is a single PDF lists the attachment and has no binary body", async () => {
+    const imap = reader({ type: "application/pdf", disposition: "attachment", dispositionParameters: { filename: "scan.pdf" }, size: 10 }, { TEXT: Buffer.from([0x25, 0x50, 0x44, 0x46, 0xff, 0xfe]) });
+    const msg = await make(imap).readMessage("INBOX:4");
+    expect({ body: msg.body, names: msg.attachments.map((a) => a.filename) }).toEqual({ body: "", names: ["scan.pdf"] });
+  });
+  it("replies to every address in a multi-address Reply-To", async () => {
+    const smtp = smtpMock();
+    await make(reader({ type: "text/plain" }, { TEXT: "x" }, env({ replyTo: [{ name: "Smith, John", address: "john@example.com" }, { name: "", address: "team@example.com" }] })), smtp).replyToMessage("INBOX:4", "ok");
+    expect(smtp.sendMail.mock.calls[0][0].to).toBe('"Smith, John" <john@example.com>, team@example.com');
+  });
+  it("forwarding an HTML-only message sends it as HTML, not raw tags in a plain body", async () => {
+    const smtp = smtpMock();
+    await make(reader({ type: "text/html" }, { TEXT: "<p>Hello</p>" }), smtp).forwardMessage("INBOX:4", ["b@example.com"], { message: "1 < 2" });
+    const sent = smtp.sendMail.mock.calls[0][0];
+    expect(sent.text).toBeUndefined();
+    expect(sent.html).toContain("<p>Hello</p>");
+    expect(sent.html).toContain("1 &lt; 2");
+  });
+  it.each(["INBOX", "TRASH", "trash"])("refuses %s as a label instead of setting a keyword that does nothing", async (label) => {
+    const imap = fakeImap();
+    await expect(make(imap).modifyLabels("INBOX:4", [], [label])).rejects.toThrow(/is a folder on IMAP/);
+    await expect(make(imap).batchModifyLabels(["INBOX:4"], [label], [])).rejects.toThrow(/is a folder on IMAP/);
+    expect(imap.messageFlagsAdd).not.toHaveBeenCalled();
+    expect(imap.messageFlagsRemove).not.toHaveBeenCalled();
+  });
+  it("multipart/alternative without attachments is not flagged hasAttachments", async () => {
+    const imap = reader({ type: "multipart/alternative", childNodes: [{ part: "1", type: "text/plain" }, { part: "2", type: "text/html" }] }, { "1": "x" });
+    expect((await make(imap).readMessage("INBOX:4")).hasAttachments).toBe(false);
   });
 });

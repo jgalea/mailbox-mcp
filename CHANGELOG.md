@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Sending.** A send is never reported as failed after the message went out, so it is not retried. When the server never confirms a send, the result says it may already have been sent, and it counts towards the daily limit. Recipients the mail server refused are named. Two approvals of one entry send it once, and an approval cut off partway shows as interrupted. A draft edited while the approval prompt is open is refused, and nothing in a queued message can draw a false line on the approval screen. Parallel sends hold to `dailySendLimit`. Replies use one recipient list everywhere: the account's own addresses are left out, Cc stays Cc, and every Reply-To address is used. Creating a draft no longer makes its recipient count as known. `update_draft` applies `allowedRecipients` and keeps the reply headers. Forwarding an HTML-only message sends HTML, and the result names any attachments of the original that were not included.
+- **IMAP.** Sending a draft strips its Bcc header. On servers without MOVE, a refused copy no longer deletes the original. Refused moves, flag changes and searches are errors. `emails_since` honours the time of day, results come back newest first, and one bad Date header no longer fails a listing. `INBOX` and `TRASH` are refused as labels, pointing to `archive_email` and `trash_emails`.
+- **JMAP.** Messages are built and submitted as RFC 8621 requires, and server rejections are errors. Replies thread, label names and `INBOX`/`UNREAD`/`STARRED` resolve, and bulk operations page past the server's limits.
+- **Gmail.** Message bodies are no longer hidden by text attachments or list footers. Replies carry the full References chain. Label names in capitals and folder names with spaces resolve. Addresses, subjects and attachment names with accents, commas or quotes are encoded correctly.
+- **Reading.** Dates and attachment names are fenced everywhere. `search_emails` and `read_email` show the thread id.
+- **Tools.** Arguments are checked against each tool's schema: unknown, missing or wrongly typed parameters are refused, and `bulk_trash` and `bulk_modify` need a non-empty query. Misspelt `approval` and `untrusted_read_lock` values are refused instead of ignored. A bulk change that fails partway is logged and can be undone. `undo_bulk_op` refuses to undo a trash on IMAP and JMAP, where it did nothing. `set_vacation` refuses invalid dates and includes the whole end day.
+- **Accounts.** Adding or removing an account no longer overwrites changes made to `accounts.json` since startup, and a removed or changed account is not served from an old connection. A new sign-in is not undone by another running session.
+- **Checks.** Private-network checks cover IPv6 and trailing-dot hosts. DMARC results inside quoted strings and comments are ignored. Attachment names in error messages are fenced.
+
 ## 0.15.1 — 2026-12-23
 
 ### Fixed
