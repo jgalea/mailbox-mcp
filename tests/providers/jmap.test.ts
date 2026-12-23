@@ -955,6 +955,13 @@ describe("JmapProvider reading", () => {
     incoming({ hasAttachment: true, attachments: [{ blobId: "Bx", name: "invoice.pdf", type: "application/pdf", size: 4 }] });
     expect((await provider.downloadAttachment("m1", "invoice.pdf")).filename).toBe("invoice.pdf");
   });
+  it.each(["text/HTML", "TEXT/HTML", " text/html "])("treats a %j part as HTML, so hidden text is still stripped", async (type) => {
+    incoming({ textBody: [{ partId: "h", type }], htmlBody: [{ partId: "h", type }], bodyValues: { h: { value: '<p>Hi</p><div style="display:none">SECRET</div>' } } });
+    expect((await provider.readMessage("m1")).bodyIsHtml).toBe(true);
+    const out = await handleToolCall("read_email", { account: "j", message_id: "m1" }, ctx);
+    expect(out.content[0].text).toContain("Hi");
+    expect(out.content[0].text).not.toContain("SECRET");
+  });
   it("forwards an HTML-only message as HTML, not raw tags in a plain body", async () => {
     incoming({ textBody: [{ partId: "h", type: "text/html" }], htmlBody: [{ partId: "h", type: "text/html" }], bodyValues: { h: { value: "<p>Hello</p>" } } });
     const id = await provider.forwardMessage("m1", ["b@example.org"]);

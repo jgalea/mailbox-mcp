@@ -46,7 +46,7 @@ function extractJmapBody(e: any): { text: string; html: boolean } {
   // HTML-only messages list their text/html part in textBody too, so the
   // part's type decides, not the list it came from.
   const textParts = (list: any[] | undefined, fallbackType: string) => (list ?? [])
-    .map((p: any) => ({ type: String(p.type ?? fallbackType), value: values[p.partId]?.value as string }))
+    .map((p: any) => ({ type: String(p.type ?? fallbackType).trim().toLowerCase(), value: values[p.partId]?.value as string }))
     .filter((p) => p.type.startsWith("text/") && p.value);
   let parts = textParts(e.textBody, "text/plain");
   if (parts.length === 0) parts = textParts(e.htmlBody, "text/html");
