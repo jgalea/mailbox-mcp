@@ -398,11 +398,17 @@ interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HID
 type Declared = { [K in keyof Props]?: { value: Props[K]; rank: number } };
 type Setter = <K extends keyof Props>(prop: K, value: Props[K] | undefined) => void;
 
+/** Whether a size or offset is one that may hide text. */
+function couldShrink(prop: keyof Props, length: Length): boolean {
+  const n = toPx(length, 16, 16, 600);
+  return /^(?:min|max|width|height|padding)/.test(prop) ? n <= NARROW : Math.abs(n) >= 400;
+}
+
 function declare<K extends keyof Props>(into: Declared, prop: K, value: Props[K], rank: number): void {
   const current = into[prop];
   const wins = !current || rank >= current.rank;
   const [winner, loser] = wins ? [value, current?.value] : [current.value, value];
-  if (loser && winner && (winner as Length).loose) mergeDeclared(into, { doubtfulBox: { value: { [prop]: { value: loser, rank: 0 } }, rank: 0 } });
+  if (loser && winner && (winner as Length).loose && couldShrink(prop, loser as Length)) mergeDeclared(into, { doubtfulBox: { value: { [prop]: { value: loser, rank: 0 } }, rank: 0 } });
   if (wins) into[prop] = { value, rank } as Declared[K];
 }
 
@@ -505,7 +511,7 @@ function isBoxKeyword(prop: string, v: string): boolean {
   return v === "auto" && /^(?:margin|left|top|right|bottom)/.test(prop);
 }
 
-const FONT_PREFIX = /^(?:normal|italic|oblique|bold|bolder|lighter|small-caps|[1-9]\d{0,2}|1000|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))$/;
+const FONT_PREFIX = /^(?:-?[\d.]+(?:deg|grad|rad|turn)|normal|italic|oblique|bold|bolder|lighter|small-caps|[1-9]\d{0,2}|1000|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))$/;
 const FONT_FAMILY = /^(?:"[^"]*"|'[^']*'|var\([^]*\)|(?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*(?: (?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*)*)$/;
 
 function setFont(v: string, set: Setter): void {
@@ -518,21 +524,22 @@ function setFont(v: string, set: Setter): void {
   const line = linePart === undefined || linePart === "normal" ? null : parseNumeric(linePart);
   if (!parts.slice(0, at).every((part) => FONT_PREFIX.test(part)) || /, ?$/.test(families) || !families || !splitTopLevel(families, ",").every((family) => FONT_FAMILY.test(family)) || line === undefined) {
     // A client ignores this if it is as wrong as it looks.
-    if (toPx(size, 16, 16) <= UNREADABLE_FONT_PX) set("doubtful", true);
-    return;
+    return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: line ?? null, rank: 0 } });
   }
   set("fontSize", size);
   set("lineHeight", line);
 }
 
-/** Whether a clip leaves nothing, or undefined for a value a client ignores. */
-function rectClips(v: string): boolean | undefined {
+function setClip(v: string, set: Setter): void {
+  if (v === "auto" || DEFAULTING.has(v)) return set("clipRect", false);
   const argument = /^rect\(([^()]*)\)?$/.exec(v)?.[1].trim();
   const sides = argument && (argument.includes(",") ? argument.split(/ ?, ?/) : argument.split(" "));
-  if (!sides || sides.length !== 4) return undefined;
+  if (!sides || sides.length !== 4) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
   const [top, right, bottom, left] = sides.map((side, i) => (side === "auto" ? (i === 1 || i === 2 ? Infinity : 0) : plainLength(side)));
-  if (top === undefined || right === undefined || bottom === undefined || left === undefined) return undefined;
-  return bottom - top <= 2 || right - left <= 2;
+  if (top === undefined || right === undefined || bottom === undefined || left === undefined) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
+  const [height, width] = [bottom - Math.max(0, top), right - Math.max(0, left)];
+  if (top > 4 || left > NARROW || height < 12 || width <= NARROW) set("doubtful", true);
+  set("clipRect", height <= 2 || width <= 2);
 }
 
 function setClipPath(v: string, set: Setter): void {
@@ -542,9 +549,10 @@ function setClipPath(v: string, set: Setter): void {
     const sides = splitTopLevel(argument.split(/ ?\bround\b/)[0], " ").map(parseNumeric);
     if (!sides.length || sides.length > 4 || !sides.every((side) => side && (side.kind !== "number" || !side.n))) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
     const [top, right = top, bottom = top, left = right] = sides.map((side) => toPx(side!, 16, 16, 100));
-    const cut = Math.max(top + bottom, right + left);
+    const cuts = [top, right, bottom, left].map((side) => Math.max(0, side));
+    const cut = Math.max(cuts[0] + cuts[2], cuts[1] + cuts[3], ...cuts);
     const relative = sides.every((side) => side!.unit === "%" || !side!.n);
-    if (cut > (relative ? 60 : 10)) set("doubtful", true);
+    if (cut > (relative ? 20 : 10)) set("doubtful", true);
     return set("clipPath", relative && cut >= 100);
   }
   if (/^(?:circle|ellipse)\( ?0(?![\d.])/.test(v)) return set("clipPath", true);
@@ -615,7 +623,7 @@ function setProperty(name: string, v: string, set: Setter): void {
       if (FUNCTION.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
       return set("position", /^(?:static|relative|absolute|fixed|sticky)$/.test(v) || defaulting ? v : undefined);
     case "clip":
-      return set("clipRect", v === "auto" || defaulting ? false : rectClips(v));
+      return setClip(v, set);
     case "-webkit-clip-path":
     case "clip-path":
       return setClipPath(v, set);
@@ -1160,6 +1168,8 @@ const PAGE_STYLE: Style = {
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
 const OFF_SCREEN = -999;
+/** Too narrow for more than a letter or two. */
+const NARROW = 16;
 
 function textPaint(style: Style): Paint | null {
   return style.textFill === undefined ? style.color : style.textFill;
@@ -1227,11 +1237,11 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.recolored ||= !!get("recolored");
   const narrow = parent.zeroWidth && !outOfFlow;
   const cellGone = cell && get("maxWidth") !== undefined && px("maxWidth", Infinity) <= 0;
-  style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : Math.min(widthIn(300), widthIn(1200))) <= 0;
-  style.zeroHeight = !grows && !inline && heightIn() <= 1;
+  style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : Math.min(widthIn(300), widthIn(1200))) <= NARROW;
+  style.zeroHeight = !grows && !inline && heightIn() <= 4;
   const fixedHeight = Math.max(Math.min(tall("height", 0), tall("maxHeight", Infinity)), tall("minHeight", 0));
   style.clipped = !grows && !inline && fixedHeight >= 16 ? false : clips || parent.clipped;
-  const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= 16 ||
+  const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= NARROW ||
     (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && (get(prop)!.n < 5 || parent.zeroHeight));
   style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || !!(cellGone && get("clipsOverflow")) || (parent.clipped && (style.zeroHeight || outOfFlow));
   style.doubtful ||= parent.shrunk && style.zeroWidth;
@@ -1242,8 +1252,10 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.flat = !!lineHeight && (lineHeight.unit || lineHeight.calc ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) <= style.fontSize * 0.3;
   }
   // Pushed out on the other side, it may be clipped there or need scrolling.
-  const pushes = ["textIndent", "marginLeft", "marginTop", ...(outOfFlow || position === "relative" ? ["left", "top"] as const : [])] as const;
-  style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (get(prop)?.unit === "%" && get(prop)!.n >= 100));
+  const pushes = ["textIndent", "marginLeft", "marginTop", "paddingLeft", "paddingTop", ...(outOfFlow || position === "relative" ? ["left", "top"] as const : [])] as const;
+  style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (get(prop)?.unit === "%" && get(prop)!.n >= 100)) ||
+    px("marginLeft") + px("paddingLeft") >= -OFF_SCREEN || px("marginTop") + px("paddingTop") >= -OFF_SCREEN ||
+    ((outOfFlow || position === "relative") && (["right", "bottom"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n <= -100));
   const box = get("doubtfulBox");
   if (box) {
     const worst = computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box });
@@ -1253,7 +1265,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.clipped ||= worst.clipped;
     style.shrunk ||= worst.shrunk;
     style.flat ||= worst.flat;
-    style.doubtful ||= worst.indent <= OFF_SCREEN;
+    style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
 
   const backgroundColor = get("backgroundColor");
