@@ -398,10 +398,14 @@ interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HID
 type Declared = { [K in keyof Props]?: { value: Props[K]; rank: number } };
 type Setter = <K extends keyof Props>(prop: K, value: Props[K] | undefined) => void;
 
+/** Whether what a length comes to depends on where the element is. */
+function dependsOnPlace(prop: keyof Props, { n, unit, calc }: Length): boolean {
+  return !!calc || (n !== 0 && (unit === "rem" || Object.hasOwn(EM_PER_UNIT, unit) || (prop === "lineHeight" && !unit)));
+}
+
 /** Whether a size or offset is one that may hide text. */
 function couldShrink(prop: keyof Props, length: Length): boolean {
-  // What these come to depends on where the element is.
-  if (length.calc || length.unit === "rem" || Object.hasOwn(EM_PER_UNIT, length.unit)) return true;
+  if (dependsOnPlace(prop, length)) return true;
   const n = toPx(length, 16, 16, 600);
   return SIZE.test(prop) ? n <= NARROW : Math.abs(n) >= 400;
 }
@@ -414,6 +418,8 @@ function worseBox(a: Declared, b: Declared): Declared {
   for (const prop of Object.keys(b) as Array<keyof Props>) {
     const [old, added] = [a[prop]?.value as Length | null | undefined, b[prop]!.value as Length | null];
     if (!old || typeof old !== "object" || !("unit" in old)) continue;
+    // Which of these hides more cannot be told yet.
+    if (added && (old.n !== added.n || old.unit !== added.unit || old.calc) && (dependsOnPlace(prop, old) || dependsOnPlace(prop, added))) box.doubtful = { value: true, rank: 0 };
     const [n, m] = [old, added ?? { n: Infinity, unit: "" }].map((length) => toPx(length, 16, 16, 600));
     if (SIZE.test(prop) ? n < m : !added || Math.abs(n) > Math.abs(m)) Object.assign(box, { [prop]: a[prop] });
   }
@@ -531,15 +537,14 @@ const FONT_PREFIX = /^(?:normal|italic|oblique|bold|bolder|lighter|small-caps|[1
 const FONT_FAMILY = /^(?:"[^"]*"|'[^']*'|var\([^]*\)|(?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*(?: (?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*)*)$/;
 
 function setFont(v: string, set: Setter): void {
-  const slanted = v.replace(/(^| )oblique ([^ ]+)/, (all, before: string, angle: string) => (Math.abs(parseAngle(angle) ?? Infinity) <= Math.PI / 2 && angle !== "0" ? before + "oblique" : all));
-  const parts = splitTopLevel(slanted.replace(/ ?\/ ?/g, "/"), " ");
+  const parts = splitTopLevel(v.replace(/ ?\/ ?/g, "/"), " ");
   const at = parts.findIndex((part) => parseFontSize(splitTopLevel(part, "/")[0]));
   if (at < 0) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
   const [sizePart, linePart] = splitTopLevel(parts[at], "/");
   const size = parseFontSize(sizePart)!;
   const families = parts.slice(at + 1).join(" ");
   const line = linePart === undefined || linePart === "normal" ? null : parseNumeric(linePart);
-  if (!parts.slice(0, at).every((part) => FONT_PREFIX.test(part)) || /, ?$/.test(families) || !families || !splitTopLevel(families, ",").every((family) => FONT_FAMILY.test(family)) || line === undefined) {
+  if (!parts.slice(0, at).every((part, i) => FONT_PREFIX.test(part) || (parts[i - 1] === "oblique" && part !== "0" && Math.abs(parseAngle(part) ?? Infinity) <= Math.PI / 2)) || /, ?$/.test(families) || !families || !splitTopLevel(families, ",").every((family) => FONT_FAMILY.test(family)) || line === undefined) {
     // A client ignores this if it is as wrong as it looks.
     return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: line ?? null, rank: 0 } });
   }
