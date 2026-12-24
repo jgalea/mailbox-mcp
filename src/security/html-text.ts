@@ -400,8 +400,24 @@ type Setter = <K extends keyof Props>(prop: K, value: Props[K] | undefined) => v
 
 /** Whether a size or offset is one that may hide text. */
 function couldShrink(prop: keyof Props, length: Length): boolean {
+  // What these come to depends on where the element is.
+  if (length.calc || length.unit === "rem" || Object.hasOwn(EM_PER_UNIT, length.unit)) return true;
   const n = toPx(length, 16, 16, 600);
-  return /^(?:min|max|width|height|padding)/.test(prop) ? n <= NARROW : Math.abs(n) >= 400;
+  return SIZE.test(prop) ? n <= NARROW : Math.abs(n) >= 400;
+}
+
+const SIZE = /^(?:min|max|width|height|padding|fontSize|lineHeight)/;
+
+/** Of two boxes that may apply, takes from each what hides more. */
+function worseBox(a: Declared, b: Declared): Declared {
+  const box: Declared = { ...a, ...b };
+  for (const prop of Object.keys(b) as Array<keyof Props>) {
+    const [old, added] = [a[prop]?.value as Length | null | undefined, b[prop]!.value as Length | null];
+    if (!old || typeof old !== "object" || !("unit" in old)) continue;
+    const [n, m] = [old, added ?? { n: Infinity, unit: "" }].map((length) => toPx(length, 16, 16, 600));
+    if (SIZE.test(prop) ? n < m : !added || Math.abs(n) > Math.abs(m)) Object.assign(box, { [prop]: a[prop] });
+  }
+  return box;
 }
 
 function declare<K extends keyof Props>(into: Declared, prop: K, value: Props[K], rank: number): void {
@@ -435,7 +451,7 @@ function mergeDeclared(into: Declared, from: Declared, extraRank = 0): void {
       into[prop] = { value: paints, rank: 0 };
       if (paints.length > MAX_DOUBTFUL_PAINTS) into.doubtful = { value: true, rank: 0 };
     } else if (prop === "doubtfulBox") {
-      const box = { ...into[prop]?.value, ...from[prop]!.value };
+      const box = worseBox(into[prop]?.value ?? {}, from[prop]!.value);
       // An absolute position can hide all that a relative one can, and more.
       if (into[prop]?.value.position && box.position?.value === "relative") box.position = into[prop]!.value.position;
       into[prop] = { value: box, rank: 0 };
@@ -511,11 +527,12 @@ function isBoxKeyword(prop: string, v: string): boolean {
   return v === "auto" && /^(?:margin|left|top|right|bottom)/.test(prop);
 }
 
-const FONT_PREFIX = /^(?:-?[\d.]+(?:deg|grad|rad|turn)|normal|italic|oblique|bold|bolder|lighter|small-caps|[1-9]\d{0,2}|1000|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))$/;
+const FONT_PREFIX = /^(?:normal|italic|oblique|bold|bolder|lighter|small-caps|[1-9]\d{0,2}|1000|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))$/;
 const FONT_FAMILY = /^(?:"[^"]*"|'[^']*'|var\([^]*\)|(?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*(?: (?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*)*)$/;
 
 function setFont(v: string, set: Setter): void {
-  const parts = splitTopLevel(v.replace(/ ?\/ ?/g, "/"), " ");
+  const slanted = v.replace(/(^| )oblique ([^ ]+)/, (all, before: string, angle: string) => (Math.abs(parseAngle(angle) ?? Infinity) <= Math.PI / 2 && angle !== "0" ? before + "oblique" : all));
+  const parts = splitTopLevel(slanted.replace(/ ?\/ ?/g, "/"), " ");
   const at = parts.findIndex((part) => parseFontSize(splitTopLevel(part, "/")[0]));
   if (at < 0) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
   const [sizePart, linePart] = splitTopLevel(parts[at], "/");
