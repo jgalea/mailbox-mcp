@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Fixed
-- `set_vacation` refuses on `draftsOnly` accounts and on accounts with `approval: "external"`, where an auto-reply would send mail nobody reviewed.
+- `set_vacation` refuses on accounts whose settings limit sending: `draftsOnly`, `approval`, `allowedRecipients`, `dailySendLimit`, and `untrustedReadLock` once it has been triggered. Gmail sends auto-replies by itself, so none of those limits applied to them.
 
 ## 0.16.0 — 2026-12-24
 

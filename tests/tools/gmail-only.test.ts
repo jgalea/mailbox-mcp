@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { handleToolCall, type ToolContext } from "../../src/tools/registry.js";
 import type { MailProvider } from "../../src/providers/interface.js";
+import { clearTaint, markTainted } from "../../src/security/taint.js";
 import "../../src/tools/gmail-only.js";
 
 function createMockGmailProvider() {
@@ -179,15 +180,31 @@ describe("gmail-only tools", () => {
       ["draftsOnly", { draftsOnly: true }, true],
       ["approval", { approval: "external" }, true],
       ["draftsOnly, when switching it off", { draftsOnly: true }, false],
-    ])("refuses on %s", async (_name, config, enabled) => {
+      ["allowedRecipients", { allowedRecipients: ["@example.com"] }, true],
+      ["dailySendLimit", { dailySendLimit: 0 }, true],
+    ])("refuses on %s", async (name, config, enabled) => {
       const result = await set(config, enabled);
       expect(result.isError).toBe(true);
-      expect(result.content[0].text).toMatch(/^Refused: account "personal" is configured (draftsOnly|approval: "external")/);
+      expect(result.content[0].text).toMatch(/^Refused: account "personal" /);
+      expect(result.content[0].text).toContain(name.split(",")[0]);
       expect(update()).not.toHaveBeenCalled();
     });
 
+    it.each(["approval", "refuse"] as const)("refuses once untrustedReadLock: %s has been triggered, not before", async (untrustedReadLock) => {
+      try {
+        expect((await set({ untrustedReadLock })).content[0].text).toBe("Vacation auto-reply enabled.");
+        markTainted("personal", { provider: "gmail", email: "user@example.com", untrustedReadLock }, "read_email", "stranger@example.net");
+        const result = await set({ untrustedReadLock });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain("untrustedReadLock");
+        expect(update()).toHaveBeenCalledTimes(1);
+      } finally {
+        clearTaint("personal");
+      }
+    });
+
     it("still works on other accounts", async () => {
-      expect((await set({})).content[0].text).toBe("Vacation auto-reply enabled.");
+      expect((await set({ allowedRecipients: [] })).content[0].text).toBe("Vacation auto-reply enabled.");
       expect(update()).toHaveBeenCalledTimes(1);
     });
   });
