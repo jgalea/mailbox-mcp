@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Fixed
+- `set_vacation` refuses on accounts whose settings limit sending: `draftsOnly`, `approval`, `allowedRecipients`, `dailySendLimit`, and `untrustedReadLock` once it has been triggered. Gmail sends auto-replies by itself, so none of those limits applied to them.
+
+## 0.16.0 — 2026-12-24
+
+### Fixed
 - **Sending.** A send is never reported as failed after the message went out, so it is not retried. When the server never confirms a send, the result says it may already have been sent, and it counts towards the daily limit. Recipients the mail server refused are named. Two approvals of one entry send it once, and an approval cut off partway shows as interrupted. A draft edited while the approval prompt is open is refused, and nothing in a queued message can draw a false line on the approval screen. Parallel sends hold to `dailySendLimit`. Replies use one recipient list everywhere: the account's own addresses are left out, Cc stays Cc, and every Reply-To address is used. Creating a draft no longer makes its recipient count as known. `update_draft` applies `allowedRecipients` and keeps the reply headers. Forwarding an HTML-only message sends HTML, and the result names any attachments of the original that were not included.
 - **IMAP.** Sending a draft strips its Bcc header. On servers without MOVE, a refused copy no longer deletes the original. Refused moves, flag changes and searches are errors. `emails_since` honours the time of day, results come back newest first, and one bad Date header no longer fails a listing. `INBOX` and `TRASH` are refused as labels, pointing to `archive_email` and `trash_emails`.
 - **JMAP.** Messages are built and submitted as RFC 8621 requires, and server rejections are errors. Replies thread, label names and `INBOX`/`UNREAD`/`STARRED` resolve, and bulk operations page past the server's limits.
