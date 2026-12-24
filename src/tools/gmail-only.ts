@@ -1,6 +1,8 @@
 import { Readable } from "node:stream";
-import { registerTool, sanitizeErrorMessage } from "./registry.js";
+import { lookupAccount, registerTool, sanitizeErrorMessage } from "./registry.js";
 import { redactTokens, stripFencing } from "../security/sanitize.js";
+import { isTainted } from "../security/taint.js";
+import type { AccountConfig } from "../accounts.js";
 import { deliver, gateOutgoing, isRefusal, queueOutgoing } from "./write.js";
 import { buildEmailBuffer, shouldUseMediaUpload, type GmailEncodeOptions, type GmailProvider } from "../providers/gmail.js";
 import { loadAttachments } from "../security/attachment-loader.js";
@@ -223,8 +225,19 @@ function vacationTime(value: string, end: boolean): number | null {
   return Number.isNaN(time) ? null : time;
 }
 
+// Gmail sends auto-replies by itself, to whoever writes in, so none of the
+// send guards can run on them. Any setting that limits sending rules them out.
+function vacationBlock(account: string, config: AccountConfig | undefined): string | null {
+  if (config?.draftsOnly) return "is configured draftsOnly, and an auto-reply sends mail that nobody reviews";
+  if (config?.approval === "external") return 'is configured approval: "external", and an auto-reply sends mail that nobody reviews';
+  if (config?.allowedRecipients?.length) return "has allowedRecipients set, and an auto-reply can go to anyone who writes in";
+  if (config?.dailySendLimit !== undefined) return "has dailySendLimit set, and auto-replies are not counted towards it";
+  if (config?.untrustedReadLock && isTainted(account)) return "is locked by untrustedReadLock because this session has shown untrusted mail";
+  return null;
+}
+
 registerTool(
-  { name: "set_vacation", description: "Configure vacation auto-reply",
+  { name: "set_vacation", description: "Configure vacation auto-reply. Refuses on accounts whose settings limit sending.",
     inputSchema: { type: "object" as const, properties: {
       account: { type: "string", description: "Account alias" }, enabled: { type: "boolean", description: "Enable or disable auto-reply" },
       subject: { type: "string", description: "Auto-reply subject" }, body: { type: "string", description: "Auto-reply body (HTML)" },
@@ -234,6 +247,10 @@ registerTool(
       domain_only: { type: "boolean", description: "Only reply to same domain" },
     }, required: ["account", "enabled"] } },
   async (args, ctx) => {
+    const block = vacationBlock(args.account as string, lookupAccount(ctx, args.account as string));
+    if (block) {
+      return { content: [{ type: "text", text: `Refused: account "${args.account}" ${block}. Nothing was changed. The user can set it in Gmail, under Settings, Vacation responder.` }], isError: true };
+    }
     const gmail = getGmailApi(await ctx.getProvider(args.account as string));
     const settings: Record<string, any> = { enableAutoReply: args.enabled as boolean };
     if (args.subject) settings.responseSubject = args.subject as string;

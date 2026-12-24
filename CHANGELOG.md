@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `set_vacation` refuses on accounts whose settings limit sending: `draftsOnly`, `approval`, `allowedRecipients`, `dailySendLimit`, and `untrustedReadLock` once it has been triggered. Gmail sends auto-replies by itself, so none of those limits applied to them.
+
 ## 0.16.0 — 2026-12-24
 
 ### Fixed
