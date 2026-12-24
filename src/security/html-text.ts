@@ -53,6 +53,10 @@ const GROUPS: Array<[string, Set<string>]> = Object.entries({
   "@listStop": [...SPECIAL].filter((tag) => !/^(?:address|div|p)$/.test(tag)).join(" "),
 }).map(([key, tags]) => [key, new Set(words(tags))]);
 
+/** Browsers do not open formatting elements again before these. */
+const OUTSIDE_FORMATTING = new Set([...SPECIAL].filter((tag) => !/^(?:applet|br|button|img|input|marquee|object|select)$/.test(tag)));
+const MARKERS = new Set(words("applet caption td th marquee object template"));
+
 /** Red, green, blue and alpha. */
 type Paint = [number, number, number, number];
 
@@ -221,20 +225,38 @@ function unescapeCss(text: string): string {
 /** Works out a calculation for a font size, a root font size and the size that percentages are of. */
 type Calc = (em: number, rem: number, full: number) => number;
 type Length = { n: number; unit: string; calc?: Calc };
+/** What a calculation gives. A percentage can be added to a length, and a plain number to neither. */
+type Kind = "number" | "length" | "percentage" | "mixed";
+type Term = { calc: Calc; kind: Kind };
 
 // Mail is judged on a desktop screen in these sizes, in light colours.
 const SCREEN = { width: [801, 2560], height: [500, 1600] };
 const PX_PER_UNIT: Record<string, number> = { "": 1, px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 37.8, mm: 3.78, q: 0.945, vw: 10, vh: 10, vmin: 10, vmax: 10 };
 const EM_PER_UNIT: Record<string, number> = { em: 1, "%": 0.01, ex: 0.5, ch: 0.5 };
 
-function parseLength(v: string): Length | undefined {
-  const m = /^(?:calc\( ?)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)(?: ?\))?$/.exec(v);
+function parseNumeric(v: string): (Length & { kind: Kind }) | undefined {
+  const m = /^(calc\( ?)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)(?: ?\))?$/.exec(v);
   if (!m) {
-    const calc = MATH.test(v) ? parseMath(v) : undefined;
-    return calc && { n: finite(calc(16, 16, 600)), unit: "calc", calc };
+    const term = MATH.test(v) ? parseMath(v) : undefined;
+    return term && { n: finite(term.calc(16, 16, 600)), unit: "calc", ...term };
   }
-  if (!(m[2] === "rem" || Object.hasOwn(PX_PER_UNIT, m[2]) || Object.hasOwn(EM_PER_UNIT, m[2]))) return undefined;
-  return { n: finite(Number(m[1])), unit: m[2] };
+  const [, calculated, number, unit] = m;
+  if (!(unit === "rem" || Object.hasOwn(PX_PER_UNIT, unit) || Object.hasOwn(EM_PER_UNIT, unit))) return undefined;
+  const n = finite(Number(number));
+  if (calculated && !unit) return { n, unit: "calc", calc: () => n, kind: "number" };
+  return { n, unit, kind: unit === "%" ? "percentage" : unit ? "length" : "number" };
+}
+
+/** A client takes a plain zero for a length, but not a calculation that gives a plain number. */
+function parseLength(v: string): Length | undefined {
+  const length = parseNumeric(v);
+  return length?.calc && length.kind === "number" ? undefined : length;
+}
+
+/** A plain number or a percentage of one. */
+function parseAmount(v: string): number | undefined {
+  const amount = parseNumeric(v);
+  return amount && (amount.kind === "number" || amount.kind === "percentage") ? toPx(amount, 0, 0, 1) : undefined;
 }
 
 /** Bounded, so that a zero multiple of it is still zero. */
@@ -245,27 +267,40 @@ function finite(n: number): number {
 const MATH = /^(?:-webkit-|-moz-)?(?:calc|min|max|clamp)\(/;
 const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-|-moz-)?[a-z]*\(|[-+*/,)]/g;
 
-function parseMath(v: string): Calc | undefined {
+function parseMath(v: string): Term | undefined {
   const tokens = (v.length <= 1000 && v.match(MATH_TOKEN)) || [];
   if (tokens.join("") !== v.replace(/ /g, "")) return undefined;
-  const invalid: Calc = () => NaN;
+  const invalid: Term = { calc: () => NaN, kind: "number" };
   let at = 0;
-  const chain = (operators: string, next: () => Calc, combine: (operator: string, a: number, b: number) => number): Calc => {
-    let left = next();
-    while (at < tokens.length && operators.includes(tokens[at])) {
-      const operator = tokens[at++];
-      const [a, b] = [left, next()];
-      left = (...sizes) => combine(operator, a(...sizes), b(...sizes));
+  const combine = (terms: Term[], calc: Calc): Term => {
+    const kinds = new Set(terms.map(({ kind }) => kind));
+    if (kinds.size === 1) return { calc, kind: terms[0].kind };
+    return kinds.has("number") ? invalid : { calc, kind: "mixed" };
+  };
+  const sum = (): Term => {
+    let left = product();
+    while (tokens[at] === "+" || tokens[at] === "-") {
+      const sign = tokens[at++] === "+" ? 1 : -1;
+      const [a, b] = [left, product()];
+      left = combine([a, b], (...sizes) => a.calc(...sizes) + sign * b.calc(...sizes));
     }
     return left;
   };
-  const sum = (): Calc => chain("+-", product, (operator, a, b) => (operator === "+" ? a + b : a - b));
-  const product = (): Calc => chain("*/", value, (operator, a, b) => (operator === "*" ? a * b : a / b));
-  const value = (): Calc => {
+  const product = (): Term => {
+    let left = value();
+    while (tokens[at] === "*" || tokens[at] === "/") {
+      const divides = tokens[at++] === "/";
+      const [a, b] = [left, value()];
+      if (b.kind !== "number" && (divides || a.kind !== "number")) left = invalid;
+      else left = { calc: (...sizes) => (divides ? a.calc(...sizes) / b.calc(...sizes) : a.calc(...sizes) * b.calc(...sizes)), kind: a.kind === "number" ? b.kind : a.kind };
+    }
+    return left;
+  };
+  const value = (): Term => {
     const token = tokens[at++] ?? "";
     if (!token.endsWith("(")) {
-      const length = parseLength(token);
-      return length ? (...sizes) => toPx(length, ...sizes) : invalid;
+      const length = parseNumeric(token);
+      return length ? { calc: (...sizes) => toPx(length, ...sizes), kind: length.kind } : invalid;
     }
     const args = [sum()];
     while (tokens[at] === ",") {
@@ -278,14 +313,14 @@ function parseMath(v: string): Calc | undefined {
     switch (token.replace(/^-[a-z]+-/, "")) {
       case "(":
       case "calc(": return args.length === 1 ? args[0] : invalid;
-      case "min(": return (...sizes) => Math.min(...args.map((arg) => arg(...sizes)));
-      case "max(": return (...sizes) => Math.max(...args.map((arg) => arg(...sizes)));
-      case "clamp(": return args.length === 3 ? (...sizes) => Math.max(args[0](...sizes), Math.min(args[1](...sizes), args[2](...sizes))) : invalid;
+      case "min(": return combine(args, (...sizes) => Math.min(...args.map(({ calc }) => calc(...sizes))));
+      case "max(": return combine(args, (...sizes) => Math.max(...args.map(({ calc }) => calc(...sizes))));
+      case "clamp(": return args.length === 3 ? combine(args, (...sizes) => Math.max(args[0].calc(...sizes), Math.min(args[1].calc(...sizes), args[2].calc(...sizes)))) : invalid;
       default: return invalid;
     }
   };
-  const calc = sum();
-  return at < tokens.length || Number.isNaN(calc(16, 16, 600)) ? undefined : calc;
+  const term = sum();
+  return at < tokens.length || Number.isNaN(term.calc(16, 16, 600)) ? undefined : term;
 }
 
 function toPx({ n, unit, calc }: Length, em: number, rem: number, full = em): number {
@@ -304,7 +339,7 @@ const BOX_PROPS = new Map(words(
 ).map((name) => [name, name.replace(/-(.)/, (_, ch: string) => ch.toUpperCase()) as BoxProp]));
 
 /** Each hides an element by itself, whatever the others say. */
-const BLOCK_HIDERS = ["scaledAway", "scaledToNothing", "movedAway", "contentHidden"] as const;
+const BLOCK_HIDERS = ["transformedAway", "movedAway", "contentHidden"] as const;
 
 interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HIDERS)[number], boolean> {
   display: string;
@@ -314,12 +349,16 @@ interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HID
   doubtful: boolean;
   invisible: boolean | null;
   opacity: number;
+  filterOpacity: number;
+  /** How much smaller each of these draws the text. */
+  scale: number;
+  transformScale: number;
+  zoom: number;
   fontSize: Length;
   clipsOverflow: boolean;
   position: string;
   clipRect: boolean;
   clipPath: boolean;
-  filteredOut: boolean;
   color: Paint | null | "inherit";
   textFill: Paint | null | "inherit" | "currentcolor";
   /** Set by rules that may not apply. */
@@ -466,8 +505,8 @@ function setProperty(name: string, v: string, set: Setter): void {
       if (v === "hidden" || v === "collapse") return set("invisible", true);
       return set("invisible", v === "visible" || v === "initial" ? false : defaulting ? null : undefined);
     case "opacity": {
-      const amount = defaulting ? { n: 1, unit: "" } : parseLength(v);
-      if (amount && /^(?:|%|calc)$/.test(amount.unit)) set("opacity", Math.min(1, Math.max(0, toPx(amount, 0, 0, 1))));
+      const amount = defaulting ? 1 : parseAmount(v);
+      if (amount !== undefined) set("opacity", clampToOne(amount));
       else if (FUNCTION.test(v)) set("doubtful", true);
       return;
     }
@@ -497,28 +536,52 @@ function setProperty(name: string, v: string, set: Setter): void {
       return set("clipPath", /^(?:inset\( ?(?:[5-9]\d|100)%|circle\( ?0)/.test(v));
     case "-webkit-transform":
     case "transform": {
-      if (FUNCTION.test(v)) return set("doubtful", true);
-      const [, moves = ""] = /\btranslate(?:3d|[xy])?\(([^()]*)\)/.exec(v) ?? [];
-      return set("scaledAway", /\bscale(?:3d|[xy])?\((?:[^(),]*,)? ?0(?:\.0*)? ?[,)]/.test(v) || movesAway(moves.split(",")));
+      const effect = v === "none" || defaulting ? transformEffect([]) : transformEffect(cssFunctions(v));
+      // What we cannot read leaves an earlier declaration in force.
+      if (!effect) return set("doubtful", true);
+      if (movesFar(effect.moves)) set("doubtful", true);
+      set("transformedAway", effect.moves.some((n) => n <= OFF_SCREEN));
+      return set("transformScale", effect.scale);
     }
-    case "translate":
-      if (FUNCTION.test(v)) return set("doubtful", true);
-      return set("movedAway", movesAway(v.split(" ")));
-    case "scale":
-      if (FUNCTION.test(v)) return set("doubtful", true);
-      return set("scaledToNothing", v.split(" ").slice(0, 2).some((n) => parseLength(n)?.n === 0));
+    case "translate": {
+      const moves = v === "none" || defaulting ? [0] : splitTopLevel(v, " ").map(distance);
+      if (moves.length > 3 || !allKnown(moves)) return set("doubtful", true);
+      if (movesFar(moves)) set("doubtful", true);
+      return set("movedAway", moves.slice(0, 2).some((n) => n <= OFF_SCREEN));
+    }
+    case "scale": {
+      const amounts = v === "none" || defaulting ? [1] : splitTopLevel(v, " ").map(parseAmount);
+      if (amounts.length > 3 || !allKnown(amounts)) return set("doubtful", true);
+      return set("scale", Math.min(...amounts.slice(0, 2).map(Math.abs)));
+    }
+    case "rotate":
+      // Turned about any axis but the one that faces the reader, it can end up edge-on.
+      if (v !== "none" && !defaulting && parseAngle(v.replace(/^z | z$/, "")) === undefined) set("doubtful", true);
+      return;
+    case "zoom": {
+      const amount = v === "normal" || v === "reset" || defaulting ? 1 : parseAmount(v);
+      if (amount !== undefined && amount >= 0) set("zoom", amount || 1);
+      else if (FUNCTION.test(v)) set("doubtful", true);
+      return;
+    }
     case "-webkit-filter":
     case "filter": {
-      if (FUNCTION.test(v)) return set("doubtful", true);
-      const amounts = (kind: string) => [...v.matchAll(new RegExp("(?:^|[ )])" + kind + "\\( ?([^() ]+) ?\\)", "g"))].map(([, amount]) => {
-        const length = parseLength(amount);
-        return length ? toPx(length, 16, 16, 1) : 1;
-      });
-      // These leave the text too faint to read, depending on what surrounds it.
-      if (amounts("blur").some((n) => n >= 2) || amounts("brightness").some((n) => n < 0.2 || n > 5) || amounts("contrast").some((n) => n < 0.2) || amounts("invert").some((n) => n > 0.4 && n < 0.6)) {
-        set("doubtful", true);
+      // Old Internet Explorer filters, which other clients ignore.
+      if (/^(?:progid:|(?:alpha|gray|chroma|mask|shadow|glow|dropshadow)\b(?!-))/.test(v)) return;
+      const filters = v === "none" || defaulting ? [] : cssFunctions(v);
+      if (!filters) return set("doubtful", true);
+      let opacity = 1;
+      for (const [kind, argument] of filters) {
+        if (kind === "drop-shadow") continue;
+        const amount = kind === "blur" ? distance(argument || "0") : kind === "hue-rotate" ? parseAngle(argument || "0") : parseAmount(argument || "1");
+        if (!FILTERS.has(kind) || amount === undefined || (amount < 0 && kind !== "hue-rotate")) return set("doubtful", true);
+        if (kind === "opacity") opacity *= clampToOne(amount);
+        // These leave the text too faint to read, depending on what surrounds it.
+        else if ((kind === "blur" && amount >= 2) || (kind === "brightness" && (amount < 0.2 || amount > 5)) || (kind === "contrast" && amount < 0.2) || (kind === "invert" && amount > 0.4 && amount < 0.6)) {
+          set("doubtful", true);
+        }
       }
-      return set("filteredOut", amounts("opacity").reduce((product, n) => product * n, 1) <= VISIBLE_ALPHA);
+      return set("filterOpacity", opacity);
     }
     case "color":
     case "-webkit-text-fill-color": {
@@ -543,8 +606,102 @@ function setProperty(name: string, v: string, set: Setter): void {
   }
 }
 
-function movesAway(distances: string[]): boolean {
-  return distances.map((distance) => parseLength(distance.trim())).some((length) => length && toPx(length, 16, 16, 600) <= OFF_SCREEN);
+const FILTERS = new Set(words("blur brightness contrast grayscale hue-rotate invert opacity saturate sepia"));
+
+function clampToOne(n: number): number {
+  return Math.min(1, Math.max(0, n));
+}
+
+function allKnown(values: Array<number | undefined>): values is number[] {
+  return values.every((value) => value !== undefined);
+}
+
+function distance(v: string): number | undefined {
+  const length = parseLength(v);
+  return length && (length.calc || length.unit || !length.n) ? toPx(length, 16, 16, 600) : undefined;
+}
+
+/** Far enough to be out of sight in some places, or once something else turns it around. */
+function movesFar(moves: number[]): boolean {
+  return moves.some((n) => n <= -400 || n >= -OFF_SCREEN);
+}
+
+const RADIANS: Record<string, number> = { deg: Math.PI / 180, grad: Math.PI / 200, rad: 1, turn: 2 * Math.PI };
+
+function parseAngle(v: string): number | undefined {
+  const [, number, unit] = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|grad|rad|turn|)$/.exec(v) ?? [];
+  if (number === undefined || (!unit && Number(number))) return undefined;
+  return finite(Number(number)) * (RADIANS[unit] ?? 0);
+}
+
+/** The functions in a value that holds nothing else, each with its arguments. */
+function cssFunctions(v: string): Array<[name: string, argument: string]> | undefined {
+  const functions: Array<[string, string]> = [];
+  for (let at = 0; at < v.length;) {
+    if (v[at] === " ") {
+      at++;
+      continue;
+    }
+    const open = v.indexOf("(", at);
+    const name = v.slice(at, open);
+    if (open < 0 || !/^[a-z][a-z0-9-]*$/.test(name)) return undefined;
+    const close = findTopLevel(v, open + 1, ")");
+    functions.push([name, v.slice(open + 1, close).trim()]);
+    at = close + 1;
+  }
+  return functions;
+}
+
+type Matrix = [a: number, b: number, c: number, d: number, e: number, f: number];
+
+/** Undefined for a transform we cannot work out, such as one in three dimensions. */
+function transformEffect(functions: Array<[string, string]> | undefined): { scale: number; moves: number[] } | undefined {
+  if (!functions) return undefined;
+  let [a, b, c, d, e, f]: Matrix = [1, 0, 0, 1, 0, 0];
+  for (const [name, argument] of functions) {
+    const m = transformMatrix(name, splitTopLevel(argument, ","));
+    if (!m) return undefined;
+    [a, b, c, d, e, f] = [
+      a * m[0] + c * m[1], b * m[0] + d * m[1], a * m[2] + c * m[3], b * m[2] + d * m[3], a * m[4] + c * m[5] + e, b * m[4] + d * m[5] + f,
+    ].map(finite) as Matrix;
+  }
+  // The smaller of the two factors by which it stretches.
+  const scale = Math.abs(Math.hypot((a + d) / 2, (b - c) / 2) - Math.hypot((a - d) / 2, (b + c) / 2));
+  return { scale, moves: [e, f] };
+}
+
+function transformMatrix(name: string, args: string[]): Matrix | undefined {
+  const [kind, axis] = /^(translate|scale|rotate|skew)(x|y|z|3d)$/.exec(name)?.slice(1) ?? [name, ""];
+  const read = (parse: (v: string) => number | undefined, least: number, most: number): number[] | undefined => {
+    const values = args.map(parse);
+    return args.length >= least && args.length <= most && allKnown(values) ? values : undefined;
+  };
+  const count = axis === "3d" ? 3 : 1;
+  switch (kind) {
+    case "translate": {
+      const moves = read(distance, count, axis ? count : 2);
+      if (!moves || (axis === "z" ? moves[0] : moves[2])) return undefined;
+      return [1, 0, 0, 1, axis === "y" || axis === "z" ? 0 : moves[0], axis === "y" ? moves[0] : moves[1] ?? 0];
+    }
+    case "scale": {
+      const amounts = read(parseAmount, count, axis ? count : 2);
+      if (!amounts) return undefined;
+      return [axis === "y" || axis === "z" ? 1 : amounts[0], 0, 0, axis === "x" || axis === "z" ? 1 : amounts[1] ?? amounts[0], 0, 0];
+    }
+    case "rotate": {
+      const [angle] = read(parseAngle, 1, 1) ?? [];
+      if (angle === undefined || (axis && axis !== "z" && angle)) return undefined;
+      return [Math.cos(angle), Math.sin(angle), -Math.sin(angle), Math.cos(angle), 0, 0];
+    }
+    case "skew": {
+      const angles = read(parseAngle, 1, axis ? 1 : 2);
+      if (!angles) return undefined;
+      return [1, Math.tan(axis === "x" ? 0 : axis ? angles[0] : angles[1] ?? 0), Math.tan(axis === "y" ? 0 : angles[0]), 1, 0, 0];
+    }
+    case "matrix": return read(parseAmount, 6, 6) as Matrix | undefined;
+    case "perspective": return args.length === 1 && distance(args[0]) !== undefined ? [1, 0, 0, 1, 0, 0] : undefined;
+    default: return undefined;
+  }
 }
 
 const IMPORTANT_RANK = 1e14;
@@ -859,6 +1016,8 @@ interface Style {
   silent: boolean;
   invisible: boolean;
   opacity: number;
+  /** How much of its size the text keeps once drawn. */
+  scale: number;
   fontSize: number;
   rootFontSize: number;
   indent: number;
@@ -884,7 +1043,7 @@ interface Style {
 }
 
 const PAGE_STYLE: Style = {
-  gone: false, silent: false, invisible: false, opacity: 1, fontSize: 16, rootFontSize: 16, indent: 0,
+  gone: false, silent: false, invisible: false, opacity: 1, scale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
   color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false,
   doubtful: false, preserve: false,
 };
@@ -908,7 +1067,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     const length = get(prop);
     return length ? toPx(length, style.fontSize, style.rootFontSize, full) : missing;
   };
-  style.opacity = parent.opacity * (get("opacity") ?? 1);
+  style.opacity = parent.opacity * (get("opacity") ?? 1) * (get("filterOpacity") ?? 1);
   style.invisible = get("invisible") ?? parent.invisible;
   style.preserve = get("preserve") ?? parent.preserve;
 
@@ -933,9 +1092,11 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const blockGone = (clips && (Math.max(...heights) <= 1 || Math.max(...widths) <= 0)) || BLOCK_HIDERS.some((prop) => get(prop));
   style.gone ||= !!(
     get("display") === "none" || get("gone") || Math.min(...offsets) <= OFF_SCREEN || (blockGone && !inline) ||
-    (outOfFlow && get("clipRect")) || get("clipPath") || get("filteredOut")
+    (outOfFlow && get("clipRect")) || get("clipPath")
   );
-  if (inline && (blockGone || px("textIndent") <= OFF_SCREEN)) style.doubtful = true;
+  const scale = (get("scale") ?? 1) * (get("transformScale") ?? 1);
+  style.scale = finite(parent.scale * (get("zoom") ?? 1) * (inline ? 1 : scale));
+  if (inline && (blockGone || px("textIndent") <= OFF_SCREEN || (scale < 1 && style.fontSize * style.scale * scale <= UNREADABLE_FONT_PX))) style.doubtful = true;
   else if (get("textIndent") !== undefined) style.indent = px("textIndent");
 
   const color = get("color");
@@ -995,7 +1156,7 @@ function boxHidden(style: Style): boolean {
 const UNREADABLE_FONT_PX = 1.6;
 
 function textHidden(style: Style): boolean {
-  if (boxHidden(style) || style.fontSize <= UNREADABLE_FONT_PX || style.indent <= OFF_SCREEN) return true;
+  if (boxHidden(style) || style.fontSize * style.scale <= UNREADABLE_FONT_PX || style.indent <= OFF_SCREEN) return true;
   // White text would already count as hidden, so any other colour can only match another background.
   if (style.recolored && style.background && !style.covered && !sameColor(style.background, WHITE)) return true;
   const paint = textPaint(style);
@@ -1207,6 +1368,13 @@ interface OpenElement {
   lastChild?: OpenElement;
   /** The element before it, kept only when a selector needs it. */
   previous?: OpenElement;
+  open?: boolean;
+  /** The same number for elements with the same tag and attributes. */
+  signature?: number;
+  /** Formatting elements from before it do not open again inside it. */
+  marksFormatting?: boolean;
+  /** How much text had been shown before it. */
+  shownBefore: number;
 }
 
 // Caps the work hostile markup could make quadratic: matching selectors and
@@ -1220,6 +1388,7 @@ export function htmlToVisibleText(html: string): VisibleText {
   let budget = WORK_BUDGET;
   let hiddenChars = 0;
   let doubtfulChars = 0;
+  let shownChars = 0;
 
   const out: string[] = [];
   let breaks = 0;
@@ -1339,7 +1508,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     const previous = parent?.lastChild;
     const id = attrs.get("id");
     const classes = new Set((attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
-    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous };
+    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous, shownBefore: shownChars };
     if (sheet.usesSiblings) el.previous = previous;
     if (parent && (previous || parent.tag !== "body" || !METADATA.has(tag))) parent.lastChild = el;
     for (const [key, tags] of GROUPS) if (tags.has(tag)) el.keys.push(key);
@@ -1359,17 +1528,24 @@ export function htmlToVisibleText(html: string): VisibleText {
       if (depths) depths.push(stack.length);
       else openAt.set(key, [stack.length]);
     }
+    el.open = true;
     stack.push(el);
   };
 
   const truncate = (depth: number): OpenElement[] => {
     const removed = stack.splice(depth);
-    for (const el of removed) for (const key of el.keys) openAt.get(key)!.pop();
+    for (const el of removed) {
+      el.open = false;
+      for (const key of el.keys) openAt.get(key)!.pop();
+    }
+    for (let i = removed.length - 1; i >= 0; i--) if (removed[i].marksFormatting) while (formatting.length && formatting.pop());
     return removed;
   };
 
-  const endLink = ({ link }: OpenElement) => {
+  const endLink = (el: OpenElement) => {
+    const { link } = el;
     if (!link || textWrites === link.textMark) return;
+    el.link = undefined;
     const limit = link.href.length + 2000;
     let label = "";
     for (let i = link.mark; i < out.length && i < link.mark + 50 && label.length < limit; i++) label += out[i].slice(0, limit);
@@ -1382,16 +1558,77 @@ export function htmlToVisibleText(html: string): VisibleText {
     truncate(depth).reverse().forEach(endLink);
   };
 
+  // Formatting elements without an end tag so far. When something else closes
+  // one, it opens again around what follows. Null marks where a cell begins.
+  const formatting: Array<OpenElement | null> = [];
+  const signatures = new Map<string, number>();
+
+  /** False when elements stay closed that should have opened again. */
+  const reopenFormatting = (): boolean => {
+    let i = formatting.length;
+    while (i > 0 && formatting[i - 1] && !formatting[i - 1]!.open && budget > 0) {
+      i--;
+      budget--;
+    }
+    for (; i < formatting.length; i++) {
+      if (budget <= 0) return false;
+      const closed = formatting[i]!;
+      budget -= 8 + closed.keys.length;
+      const parent = stack[stack.length - 1];
+      const el: OpenElement = { ...closed, lastChild: undefined, style: computeStyle(parent.style, closed.tag, closed.declared) };
+      if (closed.link) el.link = { href: closed.link.href, mark: out.length, textMark: textWrites };
+      parent.lastChild = el;
+      formatting[i] = el;
+      push(el);
+    }
+    return formatting.at(-1)?.open !== false;
+  };
+
+  const addFormatting = (el: OpenElement) => {
+    const signature = el.tag + JSON.stringify([...el.attrs]);
+    if (!signatures.has(signature)) signatures.set(signature, signatures.size);
+    el.signature = signatures.get(signature);
+    // Browsers keep only the last three that are the same.
+    let same = 0;
+    for (let i = formatting.length - 1; i >= 0 && formatting[i] && budget > 0; i--) {
+      budget--;
+      if (formatting[i]!.signature === el.signature && ++same === 3) {
+        formatting.splice(i, 1);
+        break;
+      }
+    }
+    formatting.push(el);
+  };
+
+  const formattingIndex = (tag: string): number => {
+    for (let i = formatting.length - 1; i >= 0 && formatting[i] && budget > 0; i--) {
+      budget--;
+      if (formatting[i]!.tag === tag) return i;
+    }
+    return -1;
+  };
+
   const closeFormatting = (tag: string) => {
+    const index = formattingIndex(tag);
+    if (index >= 0 && !formatting[index]!.open) {
+      formatting.splice(index, 1);
+      return;
+    }
     const depth = last(tag);
     if (depth < 0 || depth < last("@scope")) return;
     const blocks = openAt.get("@special")!;
-    if (blocks[blocks.length - 1] < depth) return close(depth);
+    const contained = blocks[blocks.length - 1] < depth;
     // Browsers give up after moving eight blocks out of the element.
-    if (budget <= 0 || (blocks.length > 8 && blocks[blocks.length - 9] > depth)) return;
+    if (!contained && (budget <= 0 || (blocks.length > 8 && blocks[blocks.length - 9] > depth))) return;
+    if (formatting[index] === stack[depth]) formatting.splice(index, 1);
+    if (contained) return close(depth);
     const [target, ...inside] = truncate(depth);
     closedStyle = target.style;
     endLink(target);
+    // Browsers move the element into the block, where it overrules what the block declares.
+    const block = inside.find((el) => SPECIAL.has(el.tag))!;
+    const moved = computeStyle(block.style, target.tag, target.declared);
+    if (textHidden(moved) || mayBeHidden(moved)) doubtfulChars += shownChars - block.shownBefore;
     for (const el of inside) {
       budget -= 8 + el.keys.length;
       el.style = computeStyle(stack[stack.length - 1].style, el.tag, el.declared);
@@ -1437,7 +1674,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     } else if (/^(?:tbody|thead|tfoot|caption|colgroup)$/.test(tag)) {
       if (table >= 0) clearToTable(table);
     } else if (tag === "a") {
-      if (last("a") > last("@marker")) closeFormatting("a");
+      if (last("a") > last("@marker") || formattingIndex("a") >= 0) closeFormatting("a");
     } else if (BLOCK_ELEMENTS.has(tag)) {
       // These end an unclosed <svg>, which would otherwise swallow the message.
       if (last("svg") > last("desc") && /^(?:br|center|div|h\d|p|table)$/.test(tag)) close(last("svg"));
@@ -1450,15 +1687,17 @@ export function htmlToVisibleText(html: string): VisibleText {
   };
 
   const emitText = (raw: string) => {
+    const complete = (TABLE_PARTS.has(stack[stack.length - 1].tag) && !raw.trim()) || reopenFormatting();
     const { style, tag, attrs } = stack[stack.length - 1];
     if (textHidden(style)) {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
+    if (!complete || mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
+    shownChars += visibleLength(raw);
   };
 
   const emitImage = ({ attrs, declared }: OpenElement) => {
@@ -1475,6 +1714,7 @@ export function htmlToVisibleText(html: string): VisibleText {
   const startTag = (tag: string, attrs: Attributes) => {
     beforeStart(tag);
     if (tag === "html" || tag === "head" || tag === "body") return;
+    if (!OUTSIDE_FORMATTING.has(tag)) reopenFormatting();
     const el = createElement(tag, attrs);
     if (!boxHidden(el.style)) {
       if (tag === "br") lineBreak(breaks + 1);
@@ -1486,7 +1726,11 @@ export function htmlToVisibleText(html: string): VisibleText {
         if (/^(https?:|mailto:)/i.test(href)) el.link = { href, mark: out.length, textMark: textWrites };
       }
     }
-    if (!VOID_ELEMENTS.has(tag)) push(el);
+    if (VOID_ELEMENTS.has(tag)) return;
+    push(el);
+    if (FORMATTING.has(tag)) addFormatting(el);
+    el.marksFormatting = MARKERS.has(tag);
+    if (el.marksFormatting) formatting.push(null);
   };
 
   push(createElement("html", roots.html));

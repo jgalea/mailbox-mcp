@@ -413,6 +413,18 @@ it("shows the summary of a closed details element and warns about the rest", () 
   expect(htmlToVisibleText(more.replace("<details", "<details open"))).toMatchObject({ doubtfulChars: 0 });
 });
 
+it("warns when there are too many cut-off elements to follow", () => {
+  const many = Array.from({ length: 5000 }, (_, i) => '<p><b id="' + i + '" style="color:#111">x').join("");
+  const { text, doubtfulChars } = htmlToVisibleText('<p><i style="display:none"></p></i>' + many + "<p>" + PAYLOAD);
+  expect(text).toContain(PAYLOAD);
+  expect(doubtfulChars).toBeGreaterThanOrEqual(PAYLOAD.length);
+});
+
+it("shows a link address once when a block cuts the link off", () => {
+  expect(htmlToVisibleText('<p><a href="https://example.com/a"><div>Buy</div></a></p>').text).toBe("Buy (https://example.com/a)");
+  expect(htmlToVisibleText('<p><a href="https://example.com/a">One<p>Two</a></p>').text.match(/example/g)).toHaveLength(1);
+});
+
 describe("large input", () => {
   // Processor time, so that a busy machine does not fail the test.
   const time = (html: string) => {
@@ -445,6 +457,11 @@ describe("large input", () => {
     ["nested conditional blocks", (n) => "<style>" + "@media screen{".repeat(n) + "</style>"],
     ["unclosed selector brackets", (n) => "<style>" + ":not([a=".repeat(n) + "{color:red}</style>"],
     ["nested calculations", (n) => '<p style="' + "width:calc((((1px + 2px) * 3) - 1px) / 2);".repeat(n) + '">x</p>'],
+    ["a long transform", (n) => '<p style="transform:' + "rotate(1deg) translateX(1px) ".repeat(n) + '">x</p>'],
+    ["a filter left open", (n) => '<p style="filter:' + "opacity(".repeat(n) + '">x</p>'],
+    ["different elements cut off", (n) => Array.from({ length: n }, (_, i) => '<p><b id="' + i + '">x').join("")],
+    ["the same element cut off", (n) => "<p><b>x".repeat(n)],
+    ["end tags for elements cut off", (n) => "<p>" + "<b><i>".repeat(n) + "</p>" + "</i>x".repeat(n)],
     ["an endless calculation", (n) => '<p style="opacity:calc(' + "(".repeat(n) + '">x</p>'],
     ["boxes in a clipping parent", (n) => '<div style="overflow:hidden;width:0">' + '<div style="height:var(--h);width:50%">'.repeat(n)],
     ["links left open", (n) => "<a href=http:a><table><td>".repeat(n) + "q".repeat(n)],
@@ -481,6 +498,36 @@ describe("text that may or may not be hidden", () => {
     ["hwb white", inline("color:hwb(0 100% 0%)")],
     ["a transparent oklch colour", inline("color:oklch(0 0 0 / 0)")],
     ["an invalid display after none", inline("display:none;display:inline-foo")],
+    ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
+    ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
+    ["an element cut off by a new paragraph", "<p>Hello</p><p><font style=\"font-size:0\"><p>" + PAYLOAD + "</p>"],
+    ["an element cut off outside a finished table", "<p>Hello</p><p><b style=\"opacity:0\"></p><table><tr><td></td></tr></table>" + PAYLOAD + ""],
+    ["one of several elements cut off", "<p>Hello</p><p><b style=\"opacity:0\"><i></p></i>" + PAYLOAD + ""],
+    ["the effect of opacity 0 then calc(1px)", "<p>Hello</p><p style=\"opacity:0;opacity:calc(1px)\">" + PAYLOAD + "</p>"],
+    ["the effect of font 0 then calc(16)", "<p>Hello</p><p style=\"font-size:0;font-size:calc(8 + 8)\">" + PAYLOAD + "</p>"],
+    ["the effect of width 0 then calc(300)", "<p>Hello</p><div style=\"overflow:hidden;width:0;width:calc(150 + 150)\">" + PAYLOAD + "</div>"],
+    ["the effect of mixed add", "<p>Hello</p><p style=\"opacity:0;opacity:calc(1 + 1px)\">" + PAYLOAD + "</p>"],
+    ["the effect of scale 0 then junk", "<p>Hello</p><p style=\"scale:0;scale:foo\">" + PAYLOAD + "</p>"],
+    ["the effect of translate then junk", "<p>Hello</p><p style=\"translate:-9999px;translate:foo\">" + PAYLOAD + "</p>"],
+    ["the effect of filter then junk", "<p>Hello</p><p style=\"filter:opacity(0);filter:foo\">" + PAYLOAD + "</p>"],
+    ["the effect of transform then junk", "<p>Hello</p><p style=\"transform:scale(0);transform:foo\">" + PAYLOAD + "</p>"],
+    ["the effect of transform then bad arg", "<p>Hello</p><p style=\"transform:scale(0);transform:scale(1px)\">" + PAYLOAD + "</p>"],
+    ["the effect of filter then alpha()", "<p>Hello</p><p style=\"filter:opacity(0);filter:alpha(opacity=100)\">" + PAYLOAD + "</p>"],
+    ["the effect of four scales", "<p>Hello</p><p style=\"scale:0;scale:1 1 1 1\">" + PAYLOAD + "</p>"],
+    ["the effect of adjacent filters", "<p>Hello</p><p style=\"filter:opacity(1)opacity(0)\">" + PAYLOAD + "</p>"],
+    ["the effect of adjacent transforms", "<p>Hello</p><p style=\"transform:scale(1)scale(0)\">" + PAYLOAD + "</p>"],
+    ["the effect of second translate", "<p>Hello</p><p style=\"transform:translateX(1px) translateX(-9999px)\">" + PAYLOAD + "</p>"],
+    ["the effect of summed translates", "<p>Hello</p><p style=\"transform:translateX(-400px) translateX(-400px) translateX(-400px) translateX(-400px)\">" + PAYLOAD + "</p>"],
+    ["the effect of rotated translate", "<p>Hello</p><p style=\"transform:rotate(180deg) translateX(9999px)\">" + PAYLOAD + "</p>"],
+    ["the effect of mirrored translate", "<p>Hello</p><p style=\"transform:scale(-1) translateX(9999px)\">" + PAYLOAD + "</p>"],
+    ["the effect of matrix zero", "<p>Hello</p><p style=\"transform:matrix(0,0,0,0,0,0)\">" + PAYLOAD + "</p>"],
+    ["the effect of matrix away", "<p>Hello</p><p style=\"transform:matrix(1,0,0,1,-9999,0)\">" + PAYLOAD + "</p>"],
+    ["the effect of tiny scale", "<p>Hello</p><p style=\"transform:scale(.01)\">" + PAYLOAD + "</p>"],
+    ["the effect of tiny scale property", "<p>Hello</p><p style=\"scale:.01\">" + PAYLOAD + "</p>"],
+    ["the effect of products of scales", "<p>Hello</p><p style=\"transform:scale(.1) scale(.1)\">" + PAYLOAD + "</p>"],
+    ["the effect of zoom", "<p>Hello</p><p style=\"zoom:.01\">" + PAYLOAD + "</p>"],
+    ["filters that add up", "<p>Hello</p><div style=\"filter:opacity(.2)\"><p style=\"filter:opacity(.2)\">" + PAYLOAD + "</p></div>"],
+    ["scales that add up", "<p>Hello</p><div style=\"scale:.3\"><p style=\"transform:scale(.3)\">" + PAYLOAD + "</p></div>"],
     ["a filter without opacity", "<p>Hello</p><div style=\"filter:opacity(0)\">" + PAYLOAD + "</div>"],
     ["content-visibility:hidden", "<p>Hello</p><div style=\"content-visibility:hidden\">" + PAYLOAD + "</div>"],
     ["a calculated opacity", "<p>Hello</p><div style=\"opacity:calc(1 - 1)\">" + PAYLOAD + "</div>"],
@@ -537,6 +584,11 @@ describe("text that may or may not be hidden", () => {
     ["an attribute operator", hello('.h[class^="h"]{display:none}')],
     ["white on an image over white", inline("background:#fff url(https://example.com/a.png);color:#fff")],
     ["a white gradient", inline("background:linear-gradient(#fff,#fff);color:#fff")],
+    ["an element that ends inside a block", "<p>Hello</p><b style=\"font-size:0\"><p style=\"font-size:16px\">" + PAYLOAD + "</b></p>"],
+    ["an element that ends inside a block of another colour", "<p>Hello</p><i style=\"color:#fff\"><div style=\"color:#111\">" + PAYLOAD + "</i></div>"],
+    ["rotateY 90", "<p>Hello</p><p style=\"transform:rotateY(90deg)\">" + PAYLOAD + "</p>"],
+    ["rotate property", "<p>Hello</p><p style=\"rotate:y 90deg\">" + PAYLOAD + "</p>"],
+    ["a translation of most of the width", "<p>Hello</p><p style=\"transform:translateX(-100%)\">" + PAYLOAD + "</p>"],
     ["a zero-width parent with right padding", "<p>Hello</p><div style=\"width:0;padding-right:20px\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
     ["a parent of 0% width", "<p>Hello</p><div style=\"width:0%\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
     ["a maximum width of zero beside a percentage", "<p>Hello</p><div style=\"width:100%;max-width:0\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
@@ -581,6 +633,23 @@ describe("text that may or may not be hidden", () => {
     ["an animation that starts out of sight", "<style>@keyframes in{from{opacity:0}to{opacity:1}}</style><p>Sale</p>"],
     ["a striped table", "<style>tr:nth-child(odd){background:#eee}tr:nth-child(even){background:#fff}</style><table><tr><td>Sale</td></tr></table>"],
     ["an Outlook-only hide", '<a style="background:#e4405f;color:#fff;mso-hide:all">Sale</a>'],
+    ["a block of its own size inside an element", '<b style="font-size:0"><p style="font-size:16px">Sale</p></b>'],
+    ["an element closed after it was cut off", "<p><b style=\"display:none\"></p></b>Sale"],
+    ["a cell after an element cut off", "<table><tr><td><b style=\"display:none\"></td><td>Sale</td></tr></table>"],
+    ["text after a hidden link was replaced by another", "<p><a style=\"display:none\" href=\"#a\"></p><a href=\"#b\">Sale</a>"],
+    ["ordinary bold text cut off by a block", "<p><b><div>Sale</div></b></p>"],
+    ["scale 0 then 1", "<p style=\"scale:0;scale:1\">Sale</p>"],
+    ["transform none", "<p style=\"transform:scale(0);transform:none\">Sale</p>"],
+    ["rotate small", "<p style=\"transform:rotate(2deg)\">Sale</p>"],
+    ["matrix identity", "<p style=\"transform:matrix(1,0,0,1,0,0)\">Sale</p>"],
+    ["translate3d", "<p style=\"transform:translate3d(0,0,0)\">Sale</p>"],
+    ["translateZ", "<p style=\"transform:translateZ(0)\">Sale</p>"],
+    ["scale 1.05", "<p style=\"transform:scale(1.05)\">Sale</p>"],
+    ["alpha filter", "<p style=\"filter:alpha(opacity=100)\">Sale</p>"],
+    ["progid", "<p style=\"filter:progid:DXImageTransform.Microsoft.gradient(startColorstr='#80000000',endColorstr='#80000000')\">Sale</p>"],
+    ["opacity percent calc", "<p style=\"opacity:calc(50% + 50%)\">Sale</p>"],
+    ["adjacent filters", "<p style=\"filter:grayscale(1)opacity(1)\">Sale</p>"],
+    ["zoom 1", "<p style=\"zoom:1\">Sale</p>"],
     ["calc font", "<p style=\"font-size:calc(10px + 6px)\">Sale</p>"],
     ["fluid font", "<p style=\"font-size:clamp(14px, 2vw, 22px)\">Sale</p>"],
     ["hybrid column", "<div style=\"width:calc(28000% - 167400px);min-width:320px;max-width:480px;overflow:hidden\">Sale</div>"],
