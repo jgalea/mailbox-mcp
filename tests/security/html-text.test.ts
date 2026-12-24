@@ -407,6 +407,12 @@ describe("more rules than can be checked", { timeout: 30_000 }, () => {
   });
 });
 
+it("shows the summary of a closed details element and warns about the rest", () => {
+  const more = "<details><summary>More</summary><p>" + PAYLOAD + "</p></details>";
+  expect(htmlToVisibleText(more)).toMatchObject({ text: "More\n" + PAYLOAD, doubtfulChars: PAYLOAD.length });
+  expect(htmlToVisibleText(more.replace("<details", "<details open"))).toMatchObject({ doubtfulChars: 0 });
+});
+
 describe("large input", () => {
   // Processor time, so that a busy machine does not fail the test.
   const time = (html: string) => {
@@ -438,6 +444,9 @@ describe("large input", () => {
     ["sibling selectors", (n) => "<style>i ~ i ~ .h{color:red}</style>" + "<b class=h></b>".repeat(n)],
     ["nested conditional blocks", (n) => "<style>" + "@media screen{".repeat(n) + "</style>"],
     ["unclosed selector brackets", (n) => "<style>" + ":not([a=".repeat(n) + "{color:red}</style>"],
+    ["nested calculations", (n) => '<p style="' + "width:calc((((1px + 2px) * 3) - 1px) / 2);".repeat(n) + '">x</p>'],
+    ["an endless calculation", (n) => '<p style="opacity:calc(' + "(".repeat(n) + '">x</p>'],
+    ["boxes in a clipping parent", (n) => '<div style="overflow:hidden;width:0">' + '<div style="height:var(--h);width:50%">'.repeat(n)],
     ["links left open", (n) => "<a href=http:a><table><td>".repeat(n) + "q".repeat(n)],
   ])("converts %s in linear time", (_label, build) => {
     const small = time(build(10_000));
@@ -472,6 +481,20 @@ describe("text that may or may not be hidden", () => {
     ["hwb white", inline("color:hwb(0 100% 0%)")],
     ["a transparent oklch colour", inline("color:oklch(0 0 0 / 0)")],
     ["an invalid display after none", inline("display:none;display:inline-foo")],
+    ["a filter without opacity", "<p>Hello</p><div style=\"filter:opacity(0)\">" + PAYLOAD + "</div>"],
+    ["content-visibility:hidden", "<p>Hello</p><div style=\"content-visibility:hidden\">" + PAYLOAD + "</div>"],
+    ["a calculated opacity", "<p>Hello</p><div style=\"opacity:calc(1 - 1)\">" + PAYLOAD + "</div>"],
+    ["a font size from min()", "<p>Hello</p><div style=\"font-size:min(1px, 20px)\">" + PAYLOAD + "</div>"],
+    ["a font size from calc()", "<p>Hello</p><div style=\"font-size:calc(10px - 9px)\">" + PAYLOAD + "</div>"],
+    ["a font size from clamp()", "<p>Hello</p><div style=\"font-size:clamp(0px, 1em, 1px)\">" + PAYLOAD + "</div>"],
+    ["a calculated offset", "<p>Hello</p><div style=\"position:absolute;left:calc(-1px * 9999)\">" + PAYLOAD + "</div>"],
+    ["a height from max()", "<p>Hello</p><div style=\"height:max(0px, 0px);overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["a calculated indent", "<p>Hello</p><div style=\"text-indent:calc(0px - 9999px)\">" + PAYLOAD + "</div>"],
+    ["a transform that moves it away", "<p>Hello</p><div style=\"transform:translateX(-9999px)\">" + PAYLOAD + "</div>"],
+    ["translate", "<p>Hello</p><div style=\"translate:-9999px 0\">" + PAYLOAD + "</div>"],
+    ["scale", "<p>Hello</p><div style=\"scale:0\">" + PAYLOAD + "</div>"],
+    ["a calculation in em of a tiny parent", "<p>Hello</p><div style=\"font-size:1px\"><span style=\"font-size:calc(1em * 1)\">" + PAYLOAD + "</span></div>"],
+    ["a calculation left open", "<p>Hello</p><div style=\"opacity:calc((1 - 1) * 2\">" + PAYLOAD + "</div>"],
     ["display:-ms-grid after none", inline("display:none;display:-ms-grid")],
   ])("drops %s", (_name, html) => {
     expect(htmlToVisibleText(html)).toEqual({ text: "Hello", hiddenChars: PAYLOAD.length, doubtfulChars: 0 });
@@ -514,6 +537,34 @@ describe("text that may or may not be hidden", () => {
     ["an attribute operator", hello('.h[class^="h"]{display:none}')],
     ["white on an image over white", inline("background:#fff url(https://example.com/a.png);color:#fff")],
     ["a white gradient", inline("background:linear-gradient(#fff,#fff);color:#fff")],
+    ["a zero-width parent with right padding", "<p>Hello</p><div style=\"width:0;padding-right:20px\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
+    ["a parent of 0% width", "<p>Hello</p><div style=\"width:0%\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
+    ["a maximum width of zero beside a percentage", "<p>Hello</p><div style=\"width:100%;max-width:0\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
+    ["a child with its own maximum width in a zero-width parent", "<p>Hello</p><div style=\"width:0\"><div style=\"overflow:hidden;max-width:600px\">" + PAYLOAD + "</div></div>"],
+    ["a positioned zero-width parent", "<p>Hello</p><div style=\"position:absolute;width:0\"><div style=\"overflow:hidden\">" + PAYLOAD + "</div></div>"],
+    ["clipping that may apply in a zero-width parent", "<p>Hello</p><style>@media (hover:hover){.h{overflow:hidden}}</style><div style=\"width:0\"><div class=h>" + PAYLOAD + "</div></div>"],
+    ["a colour that may be inherited from an unreadable parent", "<p>Hello</p><style>@media (hover:hover){.h{color:inherit!important}}</style><div style=\"color:#fff\"><p class=h style=\"color:#000\">" + PAYLOAD + "</p></div>"],
+    ["a fill that may be inherited from an unreadable parent", "<p>Hello</p><style>@media (hover:hover){.h{-webkit-text-fill-color:inherit!important}}</style><div style=\"-webkit-text-fill-color:#fff\"><p class=h style=\"-webkit-text-fill-color:#000\">" + PAYLOAD + "</p></div>"],
+    ["a zero-height box in a clipping parent", "<p>Hello</p><div style=\"overflow:hidden\"><div style=\"height:0\">" + PAYLOAD + "</div></div>"],
+    ["a box of no maximum height deeper in a clipping parent", "<p>Hello</p><div style=\"overflow:hidden\"><div><div style=\"max-height:0\">" + PAYLOAD + "</div></div></div>"],
+    ["a positioned box in a clipping parent", "<p>Hello</p><div style=\"overflow:hidden;position:relative\"><div style=\"position:absolute\">" + PAYLOAD + "</div></div>"],
+    ["a filter that washes the text out", "<p>Hello</p><div style=\"background:#fff\"><p style=\"filter:brightness(100)contrast(0)\">" + PAYLOAD + "</p></div>"],
+    ["a closed dialog", "<p>Hello</p><dialog>" + PAYLOAD + "</dialog>"],
+    ["a popover", "<p>Hello</p><div popover>" + PAYLOAD + "</div>"],
+    ["display from a variable", "<p>Hello</p><div style=\"--x:none;display:var(--x)\">" + PAYLOAD + "</div>"],
+    ["opacity from a variable", "<p>Hello</p><div style=\"--x:0;opacity:var(--x)\">" + PAYLOAD + "</div>"],
+    ["a font size from a variable", "<p>Hello</p><div style=\"--x:0;font-size:var(--x, 0px)\">" + PAYLOAD + "</div>"],
+    ["a height from a variable", "<p>Hello</p><div style=\"--x:0;height:var(--x);overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["a margin from a variable", "<p>Hello</p><div style=\"--x:-9999px;margin-left:var(--x)\">" + PAYLOAD + "</div>"],
+    ["a margin shorthand with a variable", "<p>Hello</p><div style=\"--x:-9999px;margin:0 0 0 var(--x)\">" + PAYLOAD + "</div>"],
+    ["visibility from a variable", "<p>Hello</p><div style=\"--x:hidden;visibility:var(--x)\">" + PAYLOAD + "</div>"],
+    ["overflow from a variable", "<p>Hello</p><div style=\"--x:hidden;height:0;overflow:var(--x)\">" + PAYLOAD + "</div>"],
+    ["clipping by content-visibility:auto", "<p>Hello</p><div style=\"max-width:0;content-visibility:auto\">" + PAYLOAD + "</div>"],
+    ["a clipped cell of no maximum width", "<p>Hello</p><table><tr><td style=\"max-width:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a width that is zero on some screens", "<p>Hello</p><div style=\"width:calc(100% - 600px);overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["a scaled inline element", "<p>Hello</p><p><span style=\"scale:0\">" + PAYLOAD + "</span></p>"],
+    ["an indented inline element", "<p>Hello</p><p><span style=\"text-indent:-9999px\">" + PAYLOAD + "</span></p>"],
+    ["a percentage height in a zero-height parent", "<p>Hello</p><div style=\"height:0\"><div style=\"height:100%;overflow:hidden\">" + PAYLOAD + "</div></div>"],
   ])("keeps the text and warns about %s", (_name, html) => {
     const { text, hiddenChars, doubtfulChars } = htmlToVisibleText(html);
     expect(text).toBe("Hello\n" + PAYLOAD);
@@ -530,6 +581,22 @@ describe("text that may or may not be hidden", () => {
     ["an animation that starts out of sight", "<style>@keyframes in{from{opacity:0}to{opacity:1}}</style><p>Sale</p>"],
     ["a striped table", "<style>tr:nth-child(odd){background:#eee}tr:nth-child(even){background:#fff}</style><table><tr><td>Sale</td></tr></table>"],
     ["an Outlook-only hide", '<a style="background:#e4405f;color:#fff;mso-hide:all">Sale</a>'],
+    ["calc font", "<p style=\"font-size:calc(10px + 6px)\">Sale</p>"],
+    ["fluid font", "<p style=\"font-size:clamp(14px, 2vw, 22px)\">Sale</p>"],
+    ["hybrid column", "<div style=\"width:calc(28000% - 167400px);min-width:320px;max-width:480px;overflow:hidden\">Sale</div>"],
+    ["calc width", "<div style=\"width:calc(100% - 40px);overflow:hidden\">Sale</div>"],
+    ["negative gutter", "<div style=\"margin:0 calc(-1 * 10px)\">Sale</div>"],
+    ["clip wrapper", "<div style=\"overflow:hidden\"><p style=\"height:40px\">Sale</p></div>"],
+    ["fixed height clip wrapper", "<div style=\"overflow:hidden;height:60px\"><div style=\"height:0\">Sale</div></div>"],
+    ["open dialog", "<dialog open>Sale</dialog>"],
+    ["small translate", "<p style=\"transform:translateY(-2px)\">Sale</p>"],
+    ["grayscale filter", "<p style=\"filter:grayscale(1)\">Sale</p>"],
+    ["shadow filter", "<p style=\"filter:drop-shadow(0 0 2px #000)\">Sale</p>"],
+    ["opacity calc", "<p style=\"opacity:calc(1 - .2)\">Sale</p>"],
+    ["var padding", "<p style=\"padding:var(--p, 10px)\">Sale</p>"],
+    ["zero-width inner table", "<div style=\"width:0\"><table style=\"width:300px\"><tr><td>Sale</td></tr></table></div>"],
+    ["an inline span with a height in a clipping parent", "<div style=\"overflow:hidden\"><span style=\"height:0\">Sale</span></div>"],
+    ["a font shorthand with a variable family", "<p style=\"font:16px/1.5 var(--f)\">Sale</p>"],
   ])("does not warn about %s", (_name, html) => {
     expect(htmlToVisibleText(html)).toEqual({ text: "Sale", hiddenChars: 0, doubtfulChars: 0 });
   });

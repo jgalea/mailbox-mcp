@@ -218,7 +218,9 @@ function unescapeCss(text: string): string {
   return text.replace(/\\(?:([0-9a-f]{1,6})\s?|([\s\S]))/gi, (_, code: string | undefined, ch: string) => (code ? fromCodePoint(parseInt(code, 16)) : ch));
 }
 
-type Length = { n: number; unit: string };
+/** Works out a calculation for a font size, a root font size and the size that percentages are of. */
+type Calc = (em: number, rem: number, full: number) => number;
+type Length = { n: number; unit: string; calc?: Calc };
 
 // Mail is judged on a desktop screen in these sizes, in light colours.
 const SCREEN = { width: [801, 2560], height: [500, 1600] };
@@ -227,13 +229,69 @@ const EM_PER_UNIT: Record<string, number> = { em: 1, "%": 0.01, ex: 0.5, ch: 0.5
 
 function parseLength(v: string): Length | undefined {
   const m = /^(?:calc\( ?)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)(?: ?\))?$/.exec(v);
-  if (!m || !(m[2] === "rem" || Object.hasOwn(PX_PER_UNIT, m[2]) || Object.hasOwn(EM_PER_UNIT, m[2]))) return undefined;
-  // Kept finite, so that a zero multiple of it is still zero.
-  return { n: Math.max(-1e6, Math.min(1e6, Number(m[1]))), unit: m[2] };
+  if (!m) {
+    const calc = MATH.test(v) ? parseMath(v) : undefined;
+    return calc && { n: finite(calc(16, 16, 600)), unit: "calc", calc };
+  }
+  if (!(m[2] === "rem" || Object.hasOwn(PX_PER_UNIT, m[2]) || Object.hasOwn(EM_PER_UNIT, m[2]))) return undefined;
+  return { n: finite(Number(m[1])), unit: m[2] };
 }
 
-function toPx({ n, unit }: Length, em: number, rem: number): number {
+/** Bounded, so that a zero multiple of it is still zero. */
+function finite(n: number): number {
+  return Math.max(-1e6, Math.min(1e6, n));
+}
+
+const MATH = /^(?:-webkit-|-moz-)?(?:calc|min|max|clamp)\(/;
+const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-|-moz-)?[a-z]*\(|[-+*/,)]/g;
+
+function parseMath(v: string): Calc | undefined {
+  const tokens = (v.length <= 1000 && v.match(MATH_TOKEN)) || [];
+  if (tokens.join("") !== v.replace(/ /g, "")) return undefined;
+  const invalid: Calc = () => NaN;
+  let at = 0;
+  const chain = (operators: string, next: () => Calc, combine: (operator: string, a: number, b: number) => number): Calc => {
+    let left = next();
+    while (at < tokens.length && operators.includes(tokens[at])) {
+      const operator = tokens[at++];
+      const [a, b] = [left, next()];
+      left = (...sizes) => combine(operator, a(...sizes), b(...sizes));
+    }
+    return left;
+  };
+  const sum = (): Calc => chain("+-", product, (operator, a, b) => (operator === "+" ? a + b : a - b));
+  const product = (): Calc => chain("*/", value, (operator, a, b) => (operator === "*" ? a * b : a / b));
+  const value = (): Calc => {
+    const token = tokens[at++] ?? "";
+    if (!token.endsWith("(")) {
+      const length = parseLength(token);
+      return length ? (...sizes) => toPx(length, ...sizes) : invalid;
+    }
+    const args = [sum()];
+    while (tokens[at] === ",") {
+      at++;
+      args.push(sum());
+    }
+    // A client closes what is still open at the end.
+    if (at < tokens.length && tokens[at] !== ")") return invalid;
+    at++;
+    switch (token.replace(/^-[a-z]+-/, "")) {
+      case "(":
+      case "calc(": return args.length === 1 ? args[0] : invalid;
+      case "min(": return (...sizes) => Math.min(...args.map((arg) => arg(...sizes)));
+      case "max(": return (...sizes) => Math.max(...args.map((arg) => arg(...sizes)));
+      case "clamp(": return args.length === 3 ? (...sizes) => Math.max(args[0](...sizes), Math.min(args[1](...sizes), args[2](...sizes))) : invalid;
+      default: return invalid;
+    }
+  };
+  const calc = sum();
+  return at < tokens.length || Number.isNaN(calc(16, 16, 600)) ? undefined : calc;
+}
+
+function toPx({ n, unit, calc }: Length, em: number, rem: number, full = em): number {
+  if (calc) return finite(calc(em, rem, full) || 0);
   if (unit === "rem") return n * rem;
+  if (unit === "%") return (n * full) / 100;
   return n * (PX_PER_UNIT[unit] ?? EM_PER_UNIT[unit] * em);
 }
 
@@ -245,7 +303,10 @@ const BOX_PROPS = new Map(words(
   "margin-left margin-top padding-left padding-top padding-right padding-bottom",
 ).map((name) => [name, name.replace(/-(.)/, (_, ch: string) => ch.toUpperCase()) as BoxProp]));
 
-interface Props extends Record<BoxProp, Length | null> {
+/** Each hides an element by itself, whatever the others say. */
+const BLOCK_HIDERS = ["scaledAway", "scaledToNothing", "movedAway", "contentHidden"] as const;
+
+interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HIDERS)[number], boolean> {
   display: string;
   /** Hidden by something a later display or visibility declaration cannot undo. */
   gone: boolean;
@@ -258,11 +319,12 @@ interface Props extends Record<BoxProp, Length | null> {
   position: string;
   clipRect: boolean;
   clipPath: boolean;
-  scaledAway: boolean;
+  filteredOut: boolean;
   color: Paint | null | "inherit";
   textFill: Paint | null | "inherit" | "currentcolor";
   /** Set by rules that may not apply. */
   doubtfulColors: Paint[];
+  doubtfulInherit: boolean;
   doubtfulFills: Paint[];
   doubtfulBackgrounds: Paint[];
   doubtfulBox: Declared;
@@ -287,7 +349,8 @@ function declare<K extends keyof Props>(into: Declared, prop: K, value: Props[K]
 /** Declares at one rank. Undefined stands for an invalid value, which a client ignores. */
 function setter(into: Declared, rank: number): Setter {
   return (prop, value) => {
-    if (value !== undefined) declare(into, prop, value, rank);
+    if (prop === "doubtfulBox") mergeDeclared(into, { doubtfulBox: { value: value as Declared, rank } });
+    else if (value !== undefined) declare(into, prop, value, rank);
   };
 }
 
@@ -332,8 +395,16 @@ const IMAGE = /^(?:url|image|element|var|(?:-[a-z]+-)?(?:image-set|cross-fade|gr
 function parseFontSize(v: string): Length | undefined {
   if (Object.hasOwn(FONT_SIZES, v)) return FONT_SIZES[v];
   const length = parseLength(v);
-  if (length) return length.n < 0 || (length.n > 0 && !length.unit) ? undefined : length;
-  return /^(?:calc|min|max|clamp|var|env)\(/.test(v) ? FONT_SIZES.initial : undefined;
+  return length && !length.calc && (length.n < 0 || (length.n > 0 && !length.unit)) ? undefined : length;
+}
+
+/** Holds a function whose result we may not be able to work out. */
+const FUNCTION = /(?:^|[^a-z])(?:calc|min|max|clamp|var|env|attr|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp|if)\(/;
+
+/** The box to assume when a value cannot be worked out: the one that hides most. */
+function worstBox(prop: BoxProp): Declared {
+  if (/^(?:padding|min)/.test(prop)) return {};
+  return { [prop]: { value: { n: /^(?:max|width|height)/.test(prop) ? 0 : -9999, unit: "px" }, rank: 0 } };
 }
 
 /** One word the background shorthand cannot contain makes a client ignore all of it. */
@@ -364,11 +435,15 @@ function setBackground(v: string, set: Setter): void {
 function setProperty(name: string, v: string, set: Setter): void {
   const defaulting = DEFAULTING.has(v);
   const boxProp = BOX_PROPS.get(name);
+  if (boxProp && FUNCTION.test(v) && !parseLength(v)) return set("doubtfulBox", worstBox(boxProp));
   if (boxProp) return set(boxProp, parseLength(v) ?? (defaulting || /^(?:auto|none|(?:min|max|fit)-content)$/.test(v) ? null : undefined));
   switch (name) {
     case "margin":
     case "padding": {
       const [top = null, right = top, bottom = top, left = right] = splitTopLevel(v, " ").map((side) => parseLength(side) ?? null);
+      if (name === "margin" && splitTopLevel(v, " ").some((side) => FUNCTION.test(side) && !parseLength(side))) {
+        set("doubtfulBox", { ...worstBox("marginTop"), ...worstBox("marginLeft") });
+      }
       set(name === "margin" ? "marginTop" : "paddingTop", top);
       set(name === "margin" ? "marginLeft" : "paddingLeft", left);
       if (name === "margin") return;
@@ -376,37 +451,75 @@ function setProperty(name: string, v: string, set: Setter): void {
       return set("paddingBottom", bottom);
     }
     case "display":
+      if (FUNCTION.test(v)) return set("doubtful", true);
       return set("display", DISPLAY.test(v) ? v : undefined);
+    case "content-visibility":
+      if (FUNCTION.test(v)) return set("doubtful", true);
+      // It clips like overflow:hidden for as long as it is not visible.
+      if (v === "auto") set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
+      return set("contentHidden", v === "hidden" || (v === "visible" || v === "auto" || defaulting ? false : undefined));
+    case "contain":
+      if (/\b(?:paint|strict|content)\b/.test(v) || FUNCTION.test(v)) set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
+      return;
     case "visibility":
+      if (FUNCTION.test(v)) return set("doubtful", true);
       if (v === "hidden" || v === "collapse") return set("invisible", true);
       return set("invisible", v === "visible" || v === "initial" ? false : defaulting ? null : undefined);
     case "opacity": {
       const amount = defaulting ? { n: 1, unit: "" } : parseLength(v);
-      if (amount && (!amount.unit || amount.unit === "%")) set("opacity", Math.min(1, Math.max(0, amount.unit ? amount.n / 100 : amount.n)));
+      if (amount && /^(?:|%|calc)$/.test(amount.unit)) set("opacity", Math.min(1, Math.max(0, toPx(amount, 0, 0, 1))));
+      else if (FUNCTION.test(v)) set("doubtful", true);
       return;
     }
     case "font-size":
+      if (FUNCTION.test(v) && !parseFontSize(v)) return set("doubtful", true);
       return set("fontSize", parseFontSize(v));
     case "font": {
       const system = /^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(v);
       const candidates = system ? ["initial"] : defaulting ? [v] : splitTopLevel(v, " ").slice(0, -1);
-      return set("fontSize", candidates.map((word) => parseFontSize(word.split("/")[0])).find(Boolean));
+      const size = candidates.map((word) => parseFontSize(splitTopLevel(word, "/")[0])).find(Boolean);
+      return !size && FUNCTION.test(v) ? set("doubtful", true) : set("fontSize", size);
     }
     case "overflow":
     case "overflow-x":
     case "overflow-y":
+      if (FUNCTION.test(v)) return set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
       return set("clipsOverflow", /^(?:hidden|clip|auto|scroll|overlay)\b/.test(v) || (v === "visible" || defaulting ? false : undefined));
     case "position":
+      if (FUNCTION.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
       return set("position", /^(?:static|relative|absolute|fixed|sticky)$/.test(v) || defaulting ? v : undefined);
     case "clip":
       if (/^rect\(|^auto$/.test(v) || defaulting) set("clipRect", /^rect\( ?([\d.]+)(?:px)?(?:[ ,]+\1(?:px)?){3} ?\)$/.test(v));
       return;
     case "-webkit-clip-path":
     case "clip-path":
+      if (FUNCTION.test(v)) return set("doubtful", true);
       return set("clipPath", /^(?:inset\( ?(?:[5-9]\d|100)%|circle\( ?0)/.test(v));
     case "-webkit-transform":
-    case "transform":
-      return set("scaledAway", /\bscale(?:3d|[xy])?\( ?0(?:\.0*)? ?[,)]/.test(v));
+    case "transform": {
+      if (FUNCTION.test(v)) return set("doubtful", true);
+      const [, moves = ""] = /\btranslate(?:3d|[xy])?\(([^()]*)\)/.exec(v) ?? [];
+      return set("scaledAway", /\bscale(?:3d|[xy])?\((?:[^(),]*,)? ?0(?:\.0*)? ?[,)]/.test(v) || movesAway(moves.split(",")));
+    }
+    case "translate":
+      if (FUNCTION.test(v)) return set("doubtful", true);
+      return set("movedAway", movesAway(v.split(" ")));
+    case "scale":
+      if (FUNCTION.test(v)) return set("doubtful", true);
+      return set("scaledToNothing", v.split(" ").slice(0, 2).some((n) => parseLength(n)?.n === 0));
+    case "-webkit-filter":
+    case "filter": {
+      if (FUNCTION.test(v)) return set("doubtful", true);
+      const amounts = (kind: string) => [...v.matchAll(new RegExp("(?:^|[ )])" + kind + "\\( ?([^() ]+) ?\\)", "g"))].map(([, amount]) => {
+        const length = parseLength(amount);
+        return length ? toPx(length, 16, 16, 1) : 1;
+      });
+      // These leave the text too faint to read, depending on what surrounds it.
+      if (amounts("blur").some((n) => n >= 2) || amounts("brightness").some((n) => n < 0.2 || n > 5) || amounts("contrast").some((n) => n < 0.2) || amounts("invert").some((n) => n > 0.4 && n < 0.6)) {
+        set("doubtful", true);
+      }
+      return set("filteredOut", amounts("opacity").reduce((product, n) => product * n, 1) <= VISIBLE_ALPHA);
+    }
     case "color":
     case "-webkit-text-fill-color": {
       if (name !== "color" && (v === "initial" || v === "currentcolor")) return set("textFill", "currentcolor");
@@ -428,6 +541,10 @@ function setProperty(name: string, v: string, set: Setter): void {
       if (/^(?:pre|pre-wrap|pre-line|break-spaces|-moz-pre-wrap)$/.test(v)) return set("preserve", true);
       return set("preserve", v === "normal" || v === "nowrap" || v === "initial" ? false : defaulting ? null : undefined);
   }
+}
+
+function movesAway(distances: string[]): boolean {
+  return distances.map((distance) => parseLength(distance.trim())).some((length) => length && toPx(length, 16, 16, 600) <= OFF_SCREEN);
 }
 
 const IMPORTANT_RANK = 1e14;
@@ -561,6 +678,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.color || declared.textFill) assume("recolored", true);
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
+  if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
   return worst;
 }
 
@@ -569,7 +687,11 @@ function doubtfulCase(declared: Declared): Declared {
   const doubt: Declared = {};
   if (paintsBackground(declared)) doubt.backgroundImage = { value: true, rank: INLINE_RANK - 1 };
   if (declared.backgroundColor?.value) doubt.doubtfulBackgrounds = { value: [declared.backgroundColor.value], rank: 0 };
-  const box: Declared = {};
+  const box: Declared = { ...declared.doubtfulBox?.value };
+  for (const prop of ["width", "maxWidth", "height", "maxHeight"] as const) {
+    const length = declared[prop]?.value;
+    if (length && toPx(length, 16, 16, 600) <= 1) box[prop] = { value: length, rank: 0 };
+  }
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (Object.keys(box).length) doubt.doubtfulBox = { value: box, rank: 0 };
@@ -577,7 +699,8 @@ function doubtfulCase(declared: Declared): Declared {
   const fill = declared.textFill?.value;
   if (color && color !== "inherit") doubt.doubtfulColors = { value: [color], rank: 0 };
   if (fill && fill !== "inherit" && fill !== "currentcolor") doubt.doubtfulFills = { value: [fill], rank: 0 };
-  if (color === null || fill === null || fill === "inherit" || fill === "currentcolor" || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
+  if (color === "inherit") doubt.doubtfulInherit = { value: true, rank: 0 };
+  if (declared.doubtful || color === null || fill === null || fill === "inherit" || fill === "currentcolor" || couldHide(declared, { ...NEARLY_HIDDEN, background: undefined })) doubt.doubtful = { value: true, rank: 0 };
   return doubt;
 }
 
@@ -748,7 +871,11 @@ interface Style {
   /** Set when a declared colour is one we cannot work out. */
   unresolvedColor: boolean;
   unresolvedFill: boolean;
+  /** Perhaps too narrow or too low for any text, which only matters once something clips it. */
   zeroWidth: boolean;
+  zeroHeight: boolean;
+  /** Inside something that clips and is only as tall as its content. */
+  clipped: boolean;
   doubtful: boolean;
   doubtfulColors?: Paint[];
   doubtfulFills?: Paint[];
@@ -758,7 +885,8 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, doubtful: false, preserve: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false,
+  doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
@@ -773,35 +901,42 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
   const style: Style = { ...parent };
 
-  style.fontSize = Math.min(10_000, toPx(get("fontSize") ?? FONT_SIZES.inherit, parent.fontSize, parent.rootFontSize));
+  style.fontSize = Math.max(0, Math.min(10_000, toPx(get("fontSize") ?? FONT_SIZES.inherit, parent.fontSize, parent.rootFontSize)));
   if (tag === "html") style.rootFontSize = style.fontSize;
   // Percentages are of a size we do not know, so take 600px, a usual width for mail.
-  const px = (prop: BoxProp, missing = 0) => {
+  const px = (prop: BoxProp, missing = 0, full = 600) => {
     const length = get(prop);
-    if (!length) return missing;
-    return length.unit === "%" ? length.n * 6 : toPx(length, style.fontSize, style.rootFontSize);
+    return length ? toPx(length, style.fontSize, style.rootFontSize, full) : missing;
   };
-  if (get("textIndent") !== undefined) style.indent = px("textIndent");
   style.opacity = parent.opacity * (get("opacity") ?? 1);
   style.invisible = get("invisible") ?? parent.invisible;
   style.preserve = get("preserve") ?? parent.preserve;
 
   // Table parts grow to fit their content, whatever size they are given.
   const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && /^(?:table|inline-table|revert|$)/.test(get("display") ?? "");
-  const clips = get("clipsOverflow") && !grows;
+  const clips = !!get("clipsOverflow") && !grows;
   // A percentage height has nothing to be a percentage of, so only zero counts.
-  const tall = (prop: BoxProp, missing: number) => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing));
+  const tall = (prop: BoxProp, missing: number, full?: number) => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing, full));
+  const heightIn = (full?: number) => Math.max(Math.min(tall("height", Infinity, full), tall("maxHeight", Infinity, full)), tall("minHeight", 0, full));
+  const widthIn = (full: number, auto = Infinity) => Math.max(Math.min(px("width", auto, full), px("maxWidth", Infinity, full)), px("minWidth", 0, full));
+  // A calculation can give nothing on one screen and enough on another.
+  const heights = [300, 1200].map((full) => heightIn(full) + px("paddingBottom"));
+  const widths = [300, 1200].map((full) => widthIn(full) + px("paddingRight"));
   // The text starts after the top and left padding, so only the other two leave room for it.
-  const height = Math.max(Math.min(tall("height", Infinity), tall("maxHeight", Infinity)), tall("minHeight", 0)) + px("paddingBottom");
-  const width = Math.max(Math.min(px("width", Infinity), px("maxWidth", Infinity)), px("minWidth")) + px("paddingRight");
   const position = get("position");
   const outOfFlow = position === "absolute" || position === "fixed";
-  const offsets = [px("marginLeft") + px("paddingLeft"), px("marginTop") + px("paddingTop")];
+  const cell = grows && !outOfFlow && CELL_ELEMENTS.has(tag);
+  // Sizes and moves do nothing to an inline element, unless what surrounds it makes it a block.
+  const inline = (tag === "span" || FORMATTING.has(tag)) && /^(?:inline|)$/.test(get("display") ?? "") && !outOfFlow;
+  const offsets = cell ? [0] : [px("marginLeft") + px("paddingLeft"), px("marginTop") + px("paddingTop")];
   if (outOfFlow || position === "relative") offsets.push(px("left"), px("top"), px("right"), px("bottom"));
+  const blockGone = (clips && (Math.max(...heights) <= 1 || Math.max(...widths) <= 0)) || BLOCK_HIDERS.some((prop) => get(prop));
   style.gone ||= !!(
-    get("display") === "none" || get("gone") || (clips && (height <= 1 || width <= 0)) || Math.min(...offsets) <= OFF_SCREEN ||
-    (outOfFlow && get("clipRect")) || get("clipPath") || get("scaledAway")
+    get("display") === "none" || get("gone") || Math.min(...offsets) <= OFF_SCREEN || (blockGone && !inline) ||
+    (outOfFlow && get("clipRect")) || get("clipPath") || get("filteredOut")
   );
+  if (inline && (blockGone || px("textIndent") <= OFF_SCREEN)) style.doubtful = true;
+  else if (get("textIndent") !== undefined) style.indent = px("textIndent");
 
   const color = get("color");
   const fill = get("textFill");
@@ -810,16 +945,31 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   else if (get("doubtfulColors")) style.doubtfulColors = distinctPaints(parent.doubtfulColors, get("doubtfulColors"));
   if (fill !== undefined && fill !== "inherit") style.doubtfulFills = get("doubtfulFills");
   else if (get("doubtfulFills")) style.doubtfulFills = distinctPaints(parent.doubtfulFills, get("doubtfulFills"));
+  if (get("doubtfulInherit")) {
+    style.doubtfulColors = distinctPaints(style.doubtfulColors, [...(parent.color ? [parent.color] : []), ...(parent.doubtfulColors ?? [])]);
+    style.doubtful ||= !parent.color;
+  }
   if (color !== undefined && color !== "inherit") style.unresolvedColor = color === null;
   if (fill !== undefined && fill !== "inherit") style.unresolvedFill = fill === null;
   if (fill !== undefined && fill !== "inherit") style.textFill = fill === "currentcolor" ? undefined : fill;
   style.recolored ||= !!get("recolored");
-  const ownWidth = get("width") ?? get("maxWidth");
-  if (grows || outOfFlow) style.zeroWidth = false;
-  else if (ownWidth && ownWidth.unit !== "%") style.zeroWidth = width <= 0;
+  const narrow = parent.zeroWidth && !outOfFlow;
+  const cellGone = cell && get("maxWidth") !== undefined && px("maxWidth", Infinity) <= 0;
+  style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : Math.min(widthIn(300), widthIn(1200))) <= 0;
+  style.zeroHeight = !grows && !inline && heightIn() <= 1;
+  const fixedHeight = Math.max(Math.min(tall("height", 0), tall("maxHeight", Infinity)), tall("minHeight", 0));
+  style.clipped = !grows && !inline && fixedHeight >= 16 ? false : clips || parent.clipped;
+  const sliver = Math.min(...heights) <= 1 || Math.min(...widths) <= 0 ||
+    (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && (get(prop)!.n < 5 || parent.zeroHeight));
+  style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || !!(cellGone && get("clipsOverflow")) || (parent.clipped && (style.zeroHeight || outOfFlow));
   const box = get("doubtfulBox");
-  const sliver = (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n < 5);
-  style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || (!!box && computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box }).gone);
+  if (box) {
+    const worst = computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box });
+    style.doubtful ||= worst.gone || worst.doubtful;
+    style.zeroWidth ||= worst.zeroWidth;
+    style.zeroHeight ||= worst.zeroHeight;
+    style.clipped ||= worst.clipped;
+  }
 
   const backgroundColor = get("backgroundColor");
   const image = get("backgroundImage");
@@ -1154,6 +1304,10 @@ export function htmlToVisibleText(html: string): VisibleText {
     const hint = setter(declared, HINT_RANK);
     if (attrs.has("hidden")) hint("display", "none");
     if (attrs.get("aria-hidden")?.trim().toLowerCase() === "true" || NEVER_RENDERED.has(tag)) hint("gone", true);
+    // Shown only after a click, or at once by clients that do not know them.
+    const parent = stack.at(-1);
+    const closedDetails = parent?.tag === "details" && !parent.attrs.has("open") && !(tag === "summary" && el.firstChild);
+    if (closedDetails || (tag === "dialog" && !attrs.has("open")) || attrs.has("popover")) hint("doubtful", true);
     if (tag === "pre" || LITERAL_TEXT.has(tag)) hint("preserve", true);
     if (tag === "a" && attrs.has("href")) hint("color", LINK_BLUE);
     if (tag === "table") hint("textIndent", null);
@@ -1296,12 +1450,12 @@ export function htmlToVisibleText(html: string): VisibleText {
   };
 
   const emitText = (raw: string) => {
-    const { style } = stack[stack.length - 1];
+    const { style, tag, attrs } = stack[stack.length - 1];
     if (textHidden(style)) {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (mayBeHidden(style)) doubtfulChars += visibleLength(raw);
+    if (mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
@@ -1312,7 +1466,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     if (!alt) return;
     const tiny = (["width", "height"] as const).some((side) => {
       const size = declared[side]?.value ?? parseLength((attrs.get(side) ?? "").trim());
-      return !!size && toPx(size, 16, 16) <= 1;
+      return !!size && toPx(size, 16, 16, 600) <= 1;
     });
     if (tiny) hiddenChars += alt.length;
     else write("[image: " + alt + "]");
