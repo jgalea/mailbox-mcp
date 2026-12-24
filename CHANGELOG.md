@@ -4,6 +4,7 @@
 
 ### Fixed
 - `set_vacation` refuses on accounts whose settings limit sending: `draftsOnly`, `approval`, `allowedRecipients`, `dailySendLimit`, and `untrustedReadLock` once it has been triggered. Gmail sends auto-replies by itself, so none of those limits applied to them.
+- HTML conversion keeps visible text in common newsletter layouts, catches more ways of hiding text, warns about text that may be hidden, and stays fast on large or hostile messages.
 
 ## 0.16.0 — 2026-12-24
 
