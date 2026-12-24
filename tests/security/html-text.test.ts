@@ -413,6 +413,22 @@ it("shows the summary of a closed details element and warns about the rest", () 
   expect(htmlToVisibleText(more.replace("<details", "<details open"))).toMatchObject({ doubtfulChars: 0 });
 });
 
+it.each([
+  ["opacity:0", "opacity:1px"], ["font-size:0", "font-size:16"], ["font:0px Arial", "font:16px"], ["display:none", "display:visible"],
+  ["visibility:hidden", "visibility:block"], ["text-indent:-9999px", "text-indent:auto"], ["margin-left:-9999px", "margin-left:none"],
+  ["margin:0 0 0 -9999px", "margin:0 foo"], ["overflow:hidden;width:0", "width:none"], ["overflow:hidden;max-width:0", "max-width:auto"],
+  ["overflow:hidden;height:0", "height:none"], ["position:absolute;left:-9999px", "left:none"], ["color:#fff", "color:#00"],
+  ["clip-path:inset(50%)", "clip-path:auto"], ["position:absolute;clip:rect(0,0,0,0)", "clip:none"], ["zoom:.01", "zoom:1px"],
+  ["scale:0", "scale:1px"], ["translate:-9999px", "translate:1"], ["transform:scale(0)", "transform:scale(1 1)"], ["filter:opacity(0)", "filter:opacity(1px)"],
+])("keeps %s in force after the invalid %s", (hiding, invalid) => {
+  const { text, hiddenChars } = htmlToVisibleText("<p>Hello</p><p style='" + hiding + ";" + invalid + "'>" + PAYLOAD + "</p>");
+  expect([text, hiddenChars]).toEqual(["Hello", PAYLOAD.length]);
+});
+
+it("drops the alt text of an image drawn at no size", () => {
+  expect(htmlToVisibleText('<div style="transform:scale(0)"><img alt="' + PAYLOAD + '" src="x.png"></div>').text).toBe("");
+});
+
 it("warns when there are too many cut-off elements to follow", () => {
   const many = Array.from({ length: 5000 }, (_, i) => '<p><b id="' + i + '" style="color:#111">x').join("");
   const { text, doubtfulChars } = htmlToVisibleText('<p><i style="display:none"></p></i>' + many + "<p>" + PAYLOAD);
@@ -498,6 +514,24 @@ describe("text that may or may not be hidden", () => {
     ["hwb white", inline("color:hwb(0 100% 0%)")],
     ["a transparent oklch colour", inline("color:oklch(0 0 0 / 0)")],
     ["an invalid display after none", inline("display:none;display:inline-foo")],
+    ["an element that opens again after another ends around it", "<p>Hello</p><b><div><i style=\"color:#fff\"></b><p style=\"color:#111\">" + PAYLOAD + "</p>"],
+    ["bad drop-shadow", "<p>Hello</p><p style=\"filter:opacity(0);filter:opacity(1) drop-shadow(foo)\">" + PAYLOAD + "</p>"],
+    ["blur percent", "<p>Hello</p><p style=\"filter:opacity(0);filter:blur(0%)\">" + PAYLOAD + "</p>"],
+    ["shadow one length", "<p>Hello</p><p style=\"filter:opacity(0);filter:drop-shadow(1px)\">" + PAYLOAD + "</p>"],
+    ["matrix percent", "<p>Hello</p><p style=\"transform:scale(0);transform:matrix(100%,0,0,100%,0,0)\">" + PAYLOAD + "</p>"],
+    ["negative perspective", "<p>Hello</p><p style=\"transform:scale(0);transform:perspective(-1px)\">" + PAYLOAD + "</p>"],
+    ["empty argument", "<p>Hello</p><p style=\"transform:scale(0);transform:scale(1,)\">" + PAYLOAD + "</p>"],
+    ["perspective percent", "<p>Hello</p><p style=\"transform:scale(0);transform:perspective(10%)\">" + PAYLOAD + "</p>"],
+    ["number ending in a dot", "<p>Hello</p><p style=\"opacity:0;opacity:1.\">" + PAYLOAD + "</p>"],
+    ["length ending in a dot", "<p>Hello</p><p style=\"font-size:0;font-size:16.px\">" + PAYLOAD + "</p>"],
+    ["one pixel box", "<p>Hello</p><p style=\"width:1px;height:1px;overflow:hidden\">" + PAYLOAD + "</p>"],
+    ["one pixel wide", "<p>Hello</p><p style=\"width:1px;overflow:hidden\">" + PAYLOAD + "</p>"],
+    ["inset sums", "<p>Hello</p><p style=\"clip-path:inset(0 100% 0 0)\">" + PAYLOAD + "</p>"],
+    ["circle 0", "<p>Hello</p><p style=\"clip-path:circle(0px)\">" + PAYLOAD + "</p>"],
+    ["rect", "<p>Hello</p><p style=\"position:absolute;clip:rect(0 0 0 9px)\">" + PAYLOAD + "</p>"],
+    ["rect auto", "<p>Hello</p><p style=\"position:absolute;clip:rect(auto,1px,auto,auto)\">" + PAYLOAD + "</p>"],
+    ["font comma", "<p>Hello</p><p style=\"font-size:0;font:16px Arial,\">" + PAYLOAD + "</p>"],
+    ["font odd word", "<p>Hello</p><p style=\"font-size:0;font:foo 16px Arial\">" + PAYLOAD + "</p>"],
     ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
     ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
     ["an element cut off by a new paragraph", "<p>Hello</p><p><font style=\"font-size:0\"><p>" + PAYLOAD + "</p>"],
@@ -584,6 +618,28 @@ describe("text that may or may not be hidden", () => {
     ["an attribute operator", hello('.h[class^="h"]{display:none}')],
     ["white on an image over white", inline("background:#fff url(https://example.com/a.png);color:#fff")],
     ["a white gradient", inline("background:linear-gradient(#fff,#fff);color:#fff")],
+    ["a zero-width box in a parent as wide as its content", "<p>Hello</p><div style=\"overflow:hidden;position:absolute\"><div style=\"width:0\">" + PAYLOAD + "</div></div>"],
+    ["a zero-width box in a float", "<p>Hello</p><div style=\"overflow:hidden;float:left\"><div style=\"width:0\">" + PAYLOAD + "</div></div>"],
+    ["svg link reopened", "<p>Hello</p><p style=\"font-size:0\"><svg width=\"1\" height=\"1\"><a style=\"font-size:16px\"></svg>" + PAYLOAD + "</p>"],
+    ["svg visibility", "<p>Hello</p><div style=\"visibility:hidden\"><svg width=\"1\" height=\"1\"><a style=\"visibility:visible\"></svg>" + PAYLOAD + "</div>"],
+    ["select bold", "<p>Hello</p><div style=\"font-size:0\"><select style=\"display:none\"><b style=\"font-size:16px\"></select>" + PAYLOAD + "</div>"],
+    ["scales in a flex box", "<p>Hello</p><div style=\"display:flex\"><span style=\"scale:.2\"><b style=\"display:inline-block;scale:.2\">" + PAYLOAD + "</b></span></div>"],
+    ["nested flex", "<p>Hello</p><div style=\"display:flex\"><span style=\"display:flex;scale:.2\"><b style=\"scale:.2\">" + PAYLOAD + "</b></span></div>"],
+    ["inline flex child", "<p>Hello</p><div style=\"display:flex\"><span style=\"scale:.2\"><span style=\"display:block;scale:.3\">" + PAYLOAD + "</span></span></div>"],
+    ["flat lines clipped", "<p>Hello</p><div style=\"line-height:0;overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["flat from font", "<p>Hello</p><div style=\"font:16px/0 Arial;overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["flat inherited", "<p>Hello</p><div style=\"line-height:0\"><p style=\"margin:0;overflow:hidden\">" + PAYLOAD + "</p></div>"],
+    ["indent of the full width", "<p>Hello</p><p style=\"text-indent:100%;white-space:nowrap;overflow:hidden\">" + PAYLOAD + "</p>"],
+    ["left of the full width", "<p>Hello</p><div style=\"overflow:hidden;position:relative;height:40px\"><p style=\"position:absolute;left:100%\">" + PAYLOAD + "</p></div>"],
+    ["two pixels wide", "<p>Hello</p><p style=\"width:2px;overflow:hidden\">" + PAYLOAD + "</p>"],
+    ["inset px", "<p>Hello</p><p style=\"clip-path:inset(200px)\">" + PAYLOAD + "</p>"],
+    ["polygon", "<p>Hello</p><p style=\"clip-path:polygon(0 0,0 0,0 0)\">" + PAYLOAD + "</p>"],
+    ["circle .1px", "<p>Hello</p><p style=\"clip-path:circle(.1px)\">" + PAYLOAD + "</p>"],
+    ["loose width", "<p>Hello</p><p style=\"overflow:hidden;width:0;width:300\">" + PAYLOAD + "</p>"],
+    ["loose from a rule", "<p>Hello</p><style>.k{width:0;overflow:hidden}</style><p class=\"k\" style=\"width:300\">" + PAYLOAD + "</p>"],
+    ["small font enlarged", "<p>Hello</p><p style=\"font-size:1px;transform:scale(16);transform-origin:0 0\">" + PAYLOAD + "</p>"],
+    ["zoomed", "<p>Hello</p><p style=\"font-size:1px;zoom:16\">" + PAYLOAD + "</p>"],
+    ["a loose indent", "<p>Hello</p><p style=\"text-indent:-9999px;text-indent:1\">" + PAYLOAD + "</p>"],
     ["an element that ends inside a block", "<p>Hello</p><b style=\"font-size:0\"><p style=\"font-size:16px\">" + PAYLOAD + "</b></p>"],
     ["an element that ends inside a block of another colour", "<p>Hello</p><i style=\"color:#fff\"><div style=\"color:#111\">" + PAYLOAD + "</i></div>"],
     ["rotateY 90", "<p>Hello</p><p style=\"transform:rotateY(90deg)\">" + PAYLOAD + "</p>"],
@@ -633,6 +689,25 @@ describe("text that may or may not be hidden", () => {
     ["an animation that starts out of sight", "<style>@keyframes in{from{opacity:0}to{opacity:1}}</style><p>Sale</p>"],
     ["a striped table", "<style>tr:nth-child(odd){background:#eee}tr:nth-child(even){background:#fff}</style><table><tr><td>Sale</td></tr></table>"],
     ["an Outlook-only hide", '<a style="background:#e4405f;color:#fff;mso-hide:all">Sale</a>'],
+    ["a zero-width box in a clipping block", '<div style="overflow:hidden"><div style="width:0">Sale</div></div>'],
+    ["an inline block that clips", '<div style="overflow:hidden;display:inline-block"><p>Sale</p></div>'],
+    ["drop shadow", "<p style=\"filter:drop-shadow(0 1px 2px rgba(0,0,0,.2))\">Sale</p>"],
+    ["drop shadow colour first", "<p style=\"filter:drop-shadow(#ccc 1px 1px)\">Sale</p>"],
+    ["scale undone", "<div style=\"transform:scale(.5)\"><p style=\"transform:scale(2)\">Sale</p></div>"],
+    ["svg beside text", "<p><svg width=\"1\" height=\"1\"><a href=\"#x\"></a></svg>Sale</p>"],
+    ["perspective", "<p style=\"transform:perspective(500px)\">Sale</p>"],
+    ["normal line height", "<div style=\"line-height:1.5;overflow:hidden\">Sale</div>"],
+    ["line reset", "<div style=\"line-height:0;font-size:0\"><div style=\"line-height:22px;font-size:14px;overflow:hidden\">Sale</div></div>"],
+    ["loose width", "<div style=\"width:300\">Sale</div>"],
+    ["font list", "<p style=\"font:bold 14px/1.4 'Helvetica Neue', Arial, sans-serif\">Sale</p>"],
+    ["font system", "<p style=\"font:16px -apple-system, BlinkMacSystemFont, Segoe UI\">Sale</p>"],
+    ["font spaced slash", "<p style=\"font:italic 16px / 20px Georgia\">Sale</p>"],
+    ["margins", "<p style=\"margin:0 auto\">Sale</p>"],
+    ["inset none", "<p style=\"clip-path:inset(0)\">Sale</p>"],
+    ["rect whole", "<p style=\"position:absolute;clip:rect(auto,auto,auto,auto)\">Sale</p>"],
+    ["hsl", "<p style=\"color:hsl(0 0% 10%)\">Sale</p>"],
+    ["hsla", "<p style=\"color:hsla(210, 10%, 20%, .9)\">Sale</p>"],
+    ["percentages", "<p style=\"color:rgb(10%, 10%, 10%)\">Sale</p>"],
     ["a block of its own size inside an element", '<b style="font-size:0"><p style="font-size:16px">Sale</p></b>'],
     ["an element closed after it was cut off", "<p><b style=\"display:none\"></p></b>Sale"],
     ["a cell after an element cut off", "<table><tr><td><b style=\"display:none\"></td><td>Sale</td></tr></table>"],
