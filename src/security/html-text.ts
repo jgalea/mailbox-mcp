@@ -1281,8 +1281,13 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.invisible = get("invisible") ?? parent.invisible;
   style.preserve = get("preserve") ?? parent.preserve;
 
+  const position = get("position");
+  const outOfFlow = position === "absolute" || position === "fixed";
+  const ownDisplay = get("display") ?? "revert";
+  // Rows and cells become blocks once they float or leave the flow.
+  const tablePart = !outOfFlow && !get("floats") && (ownDisplay === "revert" ? CELL_ELEMENTS.has(tag) || (TABLE_PARTS.has(tag) && tag !== "table") : /^table-(?!caption)/.test(ownDisplay));
   // Table parts grow to fit their content, whatever size they are given.
-  const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && /^(?:table|inline-table|revert|$)/.test(get("display") ?? "");
+  const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && (tablePart || /^(?:inline-)?table$/.test(ownDisplay) || (tag === "table" && ownDisplay === "revert"));
   const clips = !!get("clipsOverflow") && !grows;
   // A percentage height has nothing to be a percentage of, so only zero counts.
   const tall = (prop: BoxProp, missing: number, full?: number) => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing, full));
@@ -1292,12 +1297,12 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const heights = [300, 1200].map((full) => heightIn(full) + px("paddingBottom"));
   const widths = [300, 1200].map((full) => widthIn(full) + px("paddingRight"));
   // The text starts after the top and left padding, so only the other two leave room for it.
-  const position = get("position");
-  const outOfFlow = position === "absolute" || position === "fixed";
   const cell = grows && !outOfFlow && CELL_ELEMENTS.has(tag);
   // Sizes and moves do nothing to an inline element, unless what surrounds it makes it a block.
   const inline = (tag === "span" || FORMATTING.has(tag)) && /^(?:inline|)$/.test(get("display") ?? "") && !outOfFlow;
-  const offsets = cell ? [0] : [px("marginLeft") + px("paddingLeft"), px("marginTop") + px("paddingTop")];
+  // Rows and cells have no margins, except inside a flex container.
+  const margins = [px("marginLeft") + px("paddingLeft"), px("marginTop") + px("paddingTop")];
+  const offsets = tablePart ? [0] : margins;
   if (outOfFlow || position === "relative") offsets.push(px("left"), px("top"), px("right"), px("bottom"));
   const blockGone = (clips && (Math.max(...heights) <= 1 || Math.max(...widths) <= 1)) || BLOCK_HIDERS.some((prop) => get(prop));
   style.gone ||= !!(
@@ -1334,7 +1339,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= NARROW ||
     (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && (get(prop)!.n < 5 || parent.zeroHeight));
   style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || !!(cellGone && get("clipsOverflow")) || (parent.clipped && (style.zeroHeight || outOfFlow));
-  style.doubtful ||= parent.shrunk && style.zeroWidth;
+  style.doubtful ||= (parent.shrunk && style.zeroWidth) || (tablePart && Math.min(...margins) <= OFF_SCREEN);
   if (!inline && Math.min(...widths) < Infinity && !style.zeroWidth) style.shrunk = false;
   else if (clips) style.shrunk ||= outOfFlow || !!get("floats") || /^(?:inline-|table)/.test(get("display") ?? "");
   const lineHeight = get("lineHeight");
