@@ -172,7 +172,7 @@ function skipCssToken(css: string, i: number): number {
   if (ch === "\\") return i + 1;
   if (ch === '"' || ch === "'") {
     let j = i + 1;
-    while (j < css.length && css[j] !== ch && css[j] !== "\n") j += css[j] === "\\" ? 2 : 1;
+    while (j < css.length && css[j] !== ch && !/[\n\r\f]/.test(css[j])) j += css[j] === "\\" ? 2 : 1;
     return j;
   }
   if (ch === "(" && css.slice(Math.max(0, i - 3), i).toLowerCase() === "url") {
@@ -217,15 +217,26 @@ function findTopLevel(css: string, from: number, stops: string): number {
   return css.length;
 }
 
-function splitTopLevel(css: string, separator: string): string[] {
+const CSS_SPACE = /[ \t\n\r\f]/;
+const CSS_SPACES = /[ \t\n\r\f]+/g;
+
+function splitTopLevel(css: string, separator: string, keepEmpty = false): string[] {
   const parts: string[] = [];
   let start = 0;
-  while (start < css.length) {
+  while (start <= css.length) {
     const end = findTopLevel(css, start, separator);
-    parts.push(css.slice(start, end).trim());
+    parts.push(trimCss(css.slice(start, end)));
     start = end + 1;
   }
-  return parts.filter(Boolean);
+  return keepEmpty ? parts : parts.filter(Boolean);
+}
+
+/** Without the white space of CSS. Any other, such as a no-break space, is part of a word. */
+function trimCss(css: string): string {
+  let [start, end] = [0, css.length];
+  while (start < end && CSS_SPACE.test(css[start])) start++;
+  while (end > start && CSS_SPACE.test(css[end - 1])) end--;
+  return css.slice(start, end);
 }
 
 function unescapeCss(text: string): string {
@@ -252,7 +263,7 @@ const EM_PER_UNIT: Record<string, number> = { em: 1, "%": 0.01, ex: 0.5, ch: 0.5
 
 function parseNumeric(v: string): (Length & { kind: Kind }) | undefined {
   const m = /^(calc\( ?)?([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)(?: ?\))?$/.exec(v);
-  if (!m) {
+  if (!m || (!m[1] && v.endsWith(")"))) {
     const term = MATH.test(v) ? parseMath(v) : undefined;
     return term && { n: finite(term.calc(16, 16, 600)), unit: "calc", ...term };
   }
@@ -280,8 +291,8 @@ function finite(n: number): number {
   return Math.max(-1e6, Math.min(1e6, n));
 }
 
-const MATH = /^(?:-webkit-|-moz-)?(?:calc|min|max|clamp)\(/;
-const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-|-moz-)?[a-z]*\(|[-+*/,)]/g;
+const MATH = /^(?:(?:-webkit-)?calc|min|max|clamp)\(/;
+const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-)?[a-z]*\(|[-+*/,)]/g;
 
 function parseMath(v: string): Term | undefined {
   const tokens = (v.length <= 1000 && v.match(MATH_TOKEN)) || [];
@@ -326,8 +337,9 @@ function parseMath(v: string): Term | undefined {
     // A client closes what is still open at the end.
     if (at < tokens.length && tokens[at] !== ")") return invalid;
     at++;
-    switch (token.replace(/^-[a-z]+-/, "")) {
+    switch (token) {
       case "(":
+      case "-webkit-calc(":
       case "calc(": return args.length === 1 ? args[0] : invalid;
       case "min(": return combine(args, (...sizes) => Math.min(...args.map(({ calc }) => calc(...sizes))));
       case "max(": return combine(args, (...sizes) => Math.max(...args.map(({ calc }) => calc(...sizes))));
@@ -486,8 +498,12 @@ function parseFontSize(v: string): Length | undefined {
   return length && !length.calc && (length.n < 0 || (length.n > 0 && !length.unit)) ? undefined : length;
 }
 
-/** Holds a function whose result we may not be able to work out. */
-const FUNCTION = /(?:^|[^a-z])(?:calc|min|max|clamp|var|env|attr|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp|if)\(/;
+const CUSTOM_FUNCTION = String.raw`(?:(?<![\w-]|[^\x00-\x7f])|(?<=<!--))--(?:[\w-]|[^\x00-\x7f])*\(`;
+/** Holds a function, unit or keyword whose result we may not be able to work out. */
+const UNRESOLVED = new RegExp(
+  String.raw`(?:^|[^a-z])(?:calc|min|max|clamp|var|env|attr|round|mod|rem|abs|sign|sin|cos|tan|pow|sqrt|hypot|log|exp|if)\(|${CUSTOM_FUNCTION}|` +
+  String.raw`\d(?:cap|ic|r?lh|r(?:cap|ch|ex|ic)|(?:cq|[dls]v)(?:[bhiw]|min|max)|v[bi])(?![\w-])|^revert-(?:layer|rule)$`,
+);
 
 /** The box to assume when a value cannot be worked out: the one that hides most. */
 function worstBox(prop: BoxProp): Declared {
@@ -533,20 +549,53 @@ function isBoxKeyword(prop: string, v: string): boolean {
   return v === "auto" && /^(?:margin|left|top|right|bottom)/.test(prop);
 }
 
-const FONT_PREFIX = /^(?:normal|italic|oblique|bold|bolder|lighter|small-caps|[1-9]\d{0,2}|1000|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))$/;
+/** The style, variant, weight and stretch. Each may come once before the size, in any order. */
+const FONT_PREFIXES = [/^(?:italic|oblique)$/, /^small-caps$/, /^(?:bold|bolder|lighter|[1-9]\d{0,2}|1000)$/, /^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/];
+/** Replaced by a value that is only known later. */
+const SUBSTITUTION = new RegExp(String.raw`(?:var|env|attr|if)\(|${CUSTOM_FUNCTION}`);
+const RESERVED_FAMILY = /^(?:inherit|initial|unset|revert|revert-layer|revert-rule|default)$/;
+const NORMAL_LINE: Length = { n: 1.2, unit: "" };
 const FONT_FAMILY = /^(?:"[^"]*"|'[^']*'|var\([^]*\)|(?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*(?: (?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*)*)$/;
 
+function acceptsFontPrefix(parts: string[]): boolean {
+  const words = parts.filter((part, i) => !(parts[i - 1] === "oblique" && part !== "0" && Math.abs(parseAngle(part) ?? Infinity) <= Math.PI / 2));
+  const kinds = words.filter((word) => word !== "normal").map((word) => FONT_PREFIXES.findIndex((kind) => kind.test(word)));
+  return words.length <= FONT_PREFIXES.length && !kinds.includes(-1) && new Set(kinds).size === kinds.length;
+}
+
+function acceptsFontFamilies(v: string): boolean {
+  return splitTopLevel(v, ",", true).every((family) => FONT_FAMILY.test(family) && !RESERVED_FAMILY.test(family));
+}
+
 function setFont(v: string, set: Setter): void {
-  const parts = splitTopLevel(v.replace(/ ?\/ ?/g, "/"), " ");
-  const at = parts.findIndex((part) => parseFontSize(splitTopLevel(part, "/")[0]));
-  if (at < 0) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
-  const [sizePart, linePart] = splitTopLevel(parts[at], "/");
+  // A string, a percentage or a function needs no space beside it.
+  const spaced = v.replace(/"[^"]*(?:"|$)|'[^']*(?:'|$)|[%)](?![%),])/g, (token) => (token.length > 1 ? " " + token + " " : token + " "));
+  const parts = splitTopLevel(spaced.replace(/ *\/ */g, "/"), " ");
+  const at = parts.findIndex((part) => parseFontSize(splitTopLevel(part, "/", true)[0]));
+  if (at < 0) return UNRESOLVED.test(v) ? set("doubtful", true) : undefined;
+  const [sizePart, linePart, ...more] = splitTopLevel(parts[at], "/", true);
   const size = parseFontSize(sizePart)!;
   const families = parts.slice(at + 1).join(" ");
   const line = linePart === undefined || linePart === "normal" ? null : parseNumeric(linePart);
-  if (!parts.slice(0, at).every((part, i) => FONT_PREFIX.test(part) || (parts[i - 1] === "oblique" && part !== "0" && Math.abs(parseAngle(part) ?? Infinity) <= Math.PI / 2)) || /, ?$/.test(families) || !families || !splitTopLevel(families, ",").every((family) => FONT_FAMILY.test(family)) || line === undefined) {
+  const negativeLine = !!line && !line.calc && line.n < 0;
+  const [known, unknown] = [false, true].map((later) => parts.slice(0, at).filter((part) => UNRESOLVED.test(part) === later));
+  // What stands before the size may be a size of its own.
+  if (unknown.length) set("doubtful", true);
+  const refused = more.length > 0 || DEFAULTING.has(sizePart) || (line === undefined && !SUBSTITUTION.test(linePart)) || negativeLine || !acceptsFontPrefix(known) || !acceptsFontFamilies(families);
+  if (SUBSTITUTION.test(v)) {
+    // A client that finds the result invalid takes the size of the parent, and ignores a malformed function.
+    const [likely, other] = refused ? [FONT_SIZES.inherit, size] : [size, FONT_SIZES.inherit];
+    // Right after the size, it may bring a line height.
+    const unknownLine = line === undefined || (linePart === undefined && families.search(SUBSTITUTION) === 0);
+    const otherLine = unknownLine ? { n: 0, unit: "px" } : refused && line;
+    set("doubtfulBox", { fontSize: { value: other, rank: 0 }, ...(otherLine && { lineHeight: { value: otherLine, rank: 0 } }) });
+    set("fontSize", { ...likely, loose: true });
+    return set("lineHeight", { ...(refused || !line ? NORMAL_LINE : line), loose: true });
+  }
+  if (refused) {
     // A client ignores this if it is as wrong as it looks.
-    return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: line ?? null, rank: 0 } });
+    const unknownLine = line === undefined && UNRESOLVED.test(linePart);
+    return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: unknownLine ? { n: 0, unit: "px" } : negativeLine ? null : line ?? null, rank: 0 } });
   }
   set("fontSize", size);
   set("lineHeight", line);
@@ -556,9 +605,9 @@ function setClip(v: string, set: Setter): void {
   if (v === "auto" || DEFAULTING.has(v)) return set("clipRect", false);
   const argument = /^rect\(([^()]*)\)?$/.exec(v)?.[1].trim();
   const sides = argument && (argument.includes(",") ? argument.split(/ ?, ?/) : argument.split(" "));
-  if (!sides || sides.length !== 4) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
+  if (!sides || sides.length !== 4) return UNRESOLVED.test(v) ? set("doubtful", true) : undefined;
   const [top, right, bottom, left] = sides.map((side, i) => (side === "auto" ? (i === 1 || i === 2 ? Infinity : 0) : plainLength(side)));
-  if (top === undefined || right === undefined || bottom === undefined || left === undefined) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
+  if (top === undefined || right === undefined || bottom === undefined || left === undefined) return UNRESOLVED.test(v) ? set("doubtful", true) : undefined;
   const [height, width] = [bottom - Math.max(0, top), right - Math.max(0, left)];
   if (top > 4 || left > NARROW || height < 12 || width <= NARROW) set("doubtful", true);
   set("clipRect", height <= 2 || width <= 2);
@@ -569,7 +618,7 @@ function setClipPath(v: string, set: Setter): void {
   const [[name, argument], ...more] = cssFunctions(v) ?? [["", ""]];
   if (name === "inset" && !more.length) {
     const sides = splitTopLevel(argument.split(/ ?\bround\b/)[0], " ").map(parseNumeric);
-    if (!sides.length || sides.length > 4 || !sides.every((side) => side && (side.kind !== "number" || !side.n))) return FUNCTION.test(v) ? set("doubtful", true) : undefined;
+    if (!sides.length || sides.length > 4 || !sides.every((side) => side && (side.kind !== "number" || !side.n))) return UNRESOLVED.test(v) ? set("doubtful", true) : undefined;
     const [top, right = top, bottom = top, left = right] = sides.map((side) => toPx(side!, 16, 16, 100));
     const cuts = [top, right, bottom, left].map((side) => Math.max(0, side));
     const cut = Math.max(cuts[0] + cuts[2], cuts[1] + cuts[3], ...cuts);
@@ -578,13 +627,13 @@ function setClipPath(v: string, set: Setter): void {
     return set("clipPath", relative && cut >= 100);
   }
   if (/^(?:circle|ellipse)\( ?0(?![\d.])/.test(v)) return set("clipPath", true);
-  if (/^(?:circle|ellipse|polygon|path|rect|xywh|shape|url)$/.test(name) || FUNCTION.test(v)) set("doubtful", true);
+  if (/^(?:circle|ellipse|polygon|path|rect|xywh|shape|url)$/.test(name) || UNRESOLVED.test(v)) set("doubtful", true);
 }
 
 function setProperty(name: string, v: string, set: Setter): void {
   const defaulting = DEFAULTING.has(v);
   const boxProp = BOX_PROPS.get(name);
-  if (boxProp && FUNCTION.test(v) && !parseLength(v)) return set("doubtfulBox", worstBox(boxProp));
+  if (boxProp && UNRESOLVED.test(v) && !parseLength(v)) return set("doubtfulBox", worstBox(boxProp));
   if (boxProp) return set(boxProp, boxLength(v) ?? (defaulting || isBoxKeyword(name, v) ? null : undefined));
   switch (name) {
     case "margin":
@@ -592,7 +641,7 @@ function setProperty(name: string, v: string, set: Setter): void {
       const parts = splitTopLevel(v, " ");
       const sides = parts.map((side) => boxLength(side) ?? (name === "margin" && side === "auto" ? null : undefined));
       if (!defaulting && (parts.length > 4 || sides.includes(undefined))) {
-        if (name === "margin" && FUNCTION.test(v)) set("doubtfulBox", { ...worstBox("marginTop"), ...worstBox("marginLeft") });
+        if (name === "margin" && UNRESOLVED.test(v)) set("doubtfulBox", { ...worstBox("marginTop"), ...worstBox("marginLeft") });
         return;
       }
       const [top = null, right = top, bottom = top, left = right] = sides;
@@ -603,46 +652,49 @@ function setProperty(name: string, v: string, set: Setter): void {
       return set("paddingBottom", bottom);
     }
     case "display":
-      if (FUNCTION.test(v)) return set("doubtful", true);
+      if (UNRESOLVED.test(v)) return set("doubtful", true);
       return set("display", DISPLAY.test(v) ? v : undefined);
     case "content-visibility":
-      if (FUNCTION.test(v)) return set("doubtful", true);
+      if (UNRESOLVED.test(v)) return set("doubtful", true);
       // It clips like overflow:hidden for as long as it is not visible.
       if (v === "auto") set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
       return set("contentHidden", v === "hidden" || (v === "visible" || v === "auto" || defaulting ? false : undefined));
     case "contain":
-      if (/\b(?:paint|strict|content)\b/.test(v) || FUNCTION.test(v)) set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
+      if (/\b(?:paint|strict|content)\b/.test(v) || UNRESOLVED.test(v)) set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
       return;
     case "visibility":
-      if (FUNCTION.test(v)) return set("doubtful", true);
+      if (UNRESOLVED.test(v)) return set("doubtful", true);
       if (v === "hidden" || v === "collapse") return set("invisible", true);
       return set("invisible", v === "visible" || v === "initial" ? false : defaulting ? null : undefined);
     case "opacity": {
       const amount = defaulting ? 1 : parseAmount(v);
       if (amount !== undefined) set("opacity", clampToOne(amount));
-      else if (FUNCTION.test(v)) set("doubtful", true);
+      else if (UNRESOLVED.test(v)) set("doubtful", true);
       return;
     }
     case "font-size":
-      if (FUNCTION.test(v) && !parseFontSize(v)) return set("doubtful", true);
+      if (UNRESOLVED.test(v) && !parseFontSize(v)) return set("doubtful", true);
       return set("fontSize", parseFontSize(v));
     case "font":
-      if (/^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(v) || defaulting) return set("fontSize", parseFontSize(defaulting ? v : "initial"));
+      if (/^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(v) || defaulting) {
+        if (defaulting && v !== "initial") set("lineHeight", { ...NORMAL_LINE, loose: true });
+        return set("fontSize", parseFontSize(defaulting ? v : "initial"));
+      }
       return setFont(v, set);
     case "line-height": {
       const height = v === "normal" || v === "initial" ? null : parseNumeric(v);
-      if (height === undefined && FUNCTION.test(v)) set("doubtfulBox", { lineHeight: { value: { n: 0, unit: "px" }, rank: 0 } });
-      return defaulting && v !== "initial" ? undefined : set("lineHeight", height);
+      if (height === undefined && UNRESOLVED.test(v)) set("doubtfulBox", { lineHeight: { value: { n: 0, unit: "px" }, rank: 0 } });
+      return set("lineHeight", defaulting && v !== "initial" ? { ...NORMAL_LINE, loose: true } : height);
     }
     case "overflow":
     case "overflow-x":
     case "overflow-y":
-      if (FUNCTION.test(v)) return set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
+      if (UNRESOLVED.test(v)) return set("doubtfulBox", { clipsOverflow: { value: true, rank: 0 } });
       return set("clipsOverflow", /^(?:hidden|clip|auto|scroll|overlay)\b/.test(v) || (v === "visible" || defaulting ? false : undefined));
     case "float":
       return set("floats", /^(?:left|right|inline-start|inline-end)$/.test(v) || (v === "none" || defaulting ? false : undefined));
     case "position":
-      if (FUNCTION.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
+      if (UNRESOLVED.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
       return set("position", /^(?:static|relative|absolute|fixed|sticky)$/.test(v) || defaulting ? v : undefined);
     case "clip":
       return setClip(v, set);
@@ -676,7 +728,7 @@ function setProperty(name: string, v: string, set: Setter): void {
     case "zoom": {
       const amount = v === "normal" || v === "reset" || defaulting ? 1 : parseAmount(v);
       if (amount !== undefined && amount >= 0) set("zoom", amount || 1);
-      else if (FUNCTION.test(v)) set("doubtful", true);
+      else if (UNRESOLVED.test(v)) set("doubtful", true);
       return;
     }
     case "-webkit-filter":
@@ -843,15 +895,25 @@ const SPECIFICITY_RANK = 1e7;
 const INLINE_RANK = 1e6 * SPECIFICITY_RANK;
 const HINT_RANK = -1;
 
+/** Whether this may mean something else to a client than it seems to once decoded, which most often makes it invalid. */
+function isMisleading(css: string, plain: RegExp): boolean {
+  if (/[^\S \t\n\r\f]|\u{212a}/u.test(css)) return true;
+  if ((css.match(/"(?:[^"\\]|\\[^])*(?:"|$)|'(?:[^'\\]|\\[^])*(?:'|$)/g) ?? []).some((string) => /[\n\r\f]/.test(string))) return true;
+  return (css.match(/\\(?:[0-9a-f]{1,6}|[^])/gi) ?? []).map(unescapeCss).some((ch) => !plain.test(ch) && !/^[^\x00-\x7f\s\u{212a}]+$/u.test(ch));
+}
+
 function parseDeclarations(style: string, rank: number): Declared {
   const out: Declared = {};
   for (const decl of splitTopLevel(stripCssComments(style), ";")) {
     const idx = decl.indexOf(":");
     if (idx < 0) continue;
     const name = unescapeCss(decl.slice(0, idx)).trim().toLowerCase();
-    const raw = unescapeCss(decl.slice(idx + 1)).replace(/\s+/g, " ").trim().toLowerCase();
+    const raw = unescapeCss(decl.slice(idx + 1)).replace(CSS_SPACES, " ").trim().toLowerCase();
     const value = raw.replace(/ ?! ?important$/, "");
-    setProperty(name, value, setter(out, value === raw ? rank : rank + IMPORTANT_RANK));
+    const misleading = isMisleading(decl.slice(0, idx), /^[\w-]$/) || isMisleading(decl.slice(idx + 1), /^[a-df-z]$/i);
+    const declared: Declared = misleading ? {} : out;
+    setProperty(name, value, setter(declared, value === raw ? rank : rank + IMPORTANT_RANK));
+    if (misleading) mergeDeclared(out, { ...doubtfulCase(declared), ...(/^font(?:-size)?$/.test(name) && { doubtful: { value: true, rank: 0 } }) });
   }
   return out;
 }
@@ -1003,7 +1065,7 @@ function addRule(sheet: Stylesheet, selectors: string, block: string, certain: b
 function addSelectors(sheet: Stylesheet, selectors: string, declared: Declared, doubt: Declared, certain: boolean): void {
   const worst = worstCase(declared);
   for (const raw of splitTopLevel(selectors, ",")) {
-    const selector = raw.replace(/\s+/g, " ");
+    const selector = raw.replace(CSS_SPACES, " ");
     const parsed = parseSelector(selector);
     if (!parsed) continue;
     const applies = certain && parsed.exact;
@@ -1061,7 +1123,7 @@ function mediaApplies(list: string): Verdict {
 function supportsApplies(condition: string): Verdict {
   const [, negated, name, value] = /^(not ?)?\( ?([a-z-]+) ?: ?([^()]+?) ?\)$/.exec(condition.replace(/\s+/g, " ").trim().toLowerCase()) ?? [];
   let known: Verdict;
-  if (/^(?:display|visibility|position)$/.test(name)) setProperty(name, value, (_, parsed) => { if (parsed !== undefined) known = true; });
+  if (/^(?:display|visibility|position)$/.test(name) && !isMisleading(condition, /^$/)) setProperty(name, value, (prop, parsed) => { if (parsed !== undefined && prop !== "doubtful" && prop !== "doubtfulBox") known = true; });
   return negated ? not(known) : known;
 }
 
@@ -1115,11 +1177,17 @@ function addNestedRules(sheet: Stylesheet, outer: string, block: string): void {
 }
 
 function parseStylesheet(source: string, into: Stylesheet, media: Verdict): void {
-  const css = stripCssComments(source).replace(/<!--|-->/g, " ");
+  const css = stripCssComments(source);
   /** Whether each block we are in is certain to apply. */
   const certain = [media === true];
   for (let pos = 0; pos < css.length;) {
-    while (/\s/.test(css[pos] ?? "")) pos++;
+    while (CSS_SPACE.test(css[pos] ?? "")) pos++;
+    // The marks of an HTML comment count for nothing between rules.
+    const mark = certain.length === 1 && /^(?:<!--|-->)/.exec(css.slice(pos, pos + 4));
+    if (mark) {
+      pos += mark[0].length;
+      continue;
+    }
     const atRule = css[pos] === "@";
     const nested = certain.length > 1;
     const open = findTopLevel(css, pos, (atRule ? "{;" : "{") + (nested ? "}" : ""));
@@ -1272,6 +1340,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const lineHeight = get("lineHeight");
   if (lineHeight !== undefined) {
     style.flat = !!lineHeight && (lineHeight.unit || lineHeight.calc ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) <= style.fontSize * 0.3;
+    // It may be that of the parent after all.
+    style.flat ||= !!lineHeight?.loose && parent.flat;
   }
   // Pushed out on the other side, it may be clipped there or need scrolling.
   const pushes = ["textIndent", "marginLeft", "marginTop", "paddingLeft", "paddingTop", ...(outOfFlow || position === "relative" ? ["left", "top"] as const : [])] as const;
@@ -1428,7 +1498,8 @@ function readTag(html: string, pos: number): { tag: string; attrs: Attributes; e
       value = html.slice(start, end);
       i = quoted ? end + 1 : end;
     }
-    if (!attrs.has(name)) attrs.set(name, decodeEntities(value));
+    // Not white space to CSS, unlike what we show for them in text.
+    if (!attrs.has(name)) attrs.set(name, decodeEntities(name === "style" ? value.replace(/&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|shy|lrm|rlm);/g, "\xa0") : value));
   }
 }
 
