@@ -653,6 +653,7 @@ function setProperty(name: string, v: string, set: Setter): void {
     }
     case "display":
       if (UNRESOLVED.test(v)) return set("doubtful", true);
+      if (v === "inherit") return set("doubtfulBox", { display: { value: "flex", rank: 0 } });
       return set("display", DISPLAY.test(v) ? v : undefined);
     case "content-visibility":
       if (UNRESOLVED.test(v)) return set("doubtful", true);
@@ -1033,6 +1034,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
   if (declared.floats?.value) assume("floats", true);
+  if (/(?:flex|grid|box)$/.test(declared.display?.value ?? "")) assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
   if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
   return worst;
 }
@@ -1050,6 +1052,7 @@ function doubtfulCase(declared: Declared): Declared {
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (declared.floats?.value) box.floats = declared.floats;
+  if (declared.display && declared.display.value !== "none") box.display = declared.display;
   if (Object.keys(box).length) doubt.doubtfulBox = { value: box, rank: 0 };
   const color = declared.color?.value;
   const fill = declared.textFill?.value;
@@ -1248,6 +1251,7 @@ interface Style {
   flat: boolean;
   /** A flex or grid container, which turns its children into blocks. */
   blockifies: boolean;
+  mayBlockify: boolean;
   doubtful: boolean;
   doubtfulColors?: Paint[];
   doubtfulFills?: Paint[];
@@ -1257,7 +1261,7 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
@@ -1271,7 +1275,7 @@ function textPaint(style: Style): Paint | null {
 }
 
 function computeStyle(parent: Style, tag: string, declared: Declared): Style {
-  if (!Object.keys(declared).length) return parent.blockifies ? { ...parent, blockifies: false } : parent;
+  if (!Object.keys(declared).length) return parent.blockifies || parent.mayBlockify ? { ...parent, blockifies: false, mayBlockify: false } : parent;
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
   const style: Style = { ...parent };
 
@@ -1293,6 +1297,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const asBlock = outOfFlow || !!get("floats") || parent.blockifies;
   const tablePart = !asBlock && (ownDisplay === "revert" ? CELL_ELEMENTS.has(tag) || (TABLE_PARTS.has(tag) && tag !== "table") : /^table-(?!caption|column)/.test(ownDisplay));
   style.blockifies = ownDisplay === "contents" ? parent.blockifies : /(?:^|[ -])(?:flex|grid)$/.test(ownDisplay);
+  // Browsers do not agree on what the old boxes do to table parts.
+  style.mayBlockify = ownDisplay === "contents" ? parent.mayBlockify : /-box$/.test(ownDisplay);
   // Table parts grow to fit their content, whatever size they are given.
   const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && (tablePart || /^(?:inline-)?table$/.test(ownDisplay) || (tag === "table" && ownDisplay === "revert"));
   const clips = !!get("clipsOverflow") && !grows;
@@ -1340,7 +1346,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const narrow = parent.zeroWidth && !outOfFlow;
   const cellGone = cell && get("maxWidth") !== undefined && px("maxWidth", Infinity) <= 0;
   style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : Math.min(widthIn(300), widthIn(1200))) <= NARROW;
-  style.zeroHeight = !grows && !inline && heightIn() <= 4;
+  style.zeroHeight = !grows && (!inline || asBlock) && heightIn() <= 4;
   const fixedHeight = Math.max(Math.min(tall("height", 0), tall("maxHeight", Infinity)), tall("minHeight", 0));
   style.clipped = !grows && !inline && fixedHeight >= 16 ? false : clips || parent.clipped;
   const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= NARROW ||
@@ -1360,7 +1366,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (get(prop)?.unit === "%" && get(prop)!.n >= 100)) ||
     px("marginLeft") + px("paddingLeft") >= -OFF_SCREEN || px("marginTop") + px("paddingTop") >= -OFF_SCREEN ||
     ((outOfFlow || position === "relative") && (["right", "bottom"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n <= -100));
-  const box = get("doubtfulBox");
+  const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
   if (box) {
     const worst = computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box });
     style.doubtful ||= worst.gone || worst.doubtful;
@@ -1369,6 +1375,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.clipped ||= worst.clipped;
     style.shrunk ||= worst.shrunk;
     style.flat ||= worst.flat;
+    style.mayBlockify ||= worst.blockifies || worst.mayBlockify;
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
 
