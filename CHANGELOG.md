@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 — 2026-12-29
+
+### Changed
+- Node.js 20 or later is required.
+- Dependencies are updated: the MCP SDK to 1.32.3, imapflow to 1.7.8 and nodemailer to 11.4.1.
 
 ### Fixed
 - HTML conversion ignores a `font` rule that browsers refuse, such as one with a repeated keyword, a negative line height, a reserved family name, or an escape or no-break space where neither may stand. Such a rule no longer brings back text hidden by an earlier `font-size:0`. Text whose size depends on a CSS variable, a custom function or a newer unit is shown with a warning when it may be hidden.
+- HTML conversion hides table cells that are pushed off the page or cut off while they float or sit in a flex or grid row, hides table columns, and keeps rows whose margin browsers ignore.
 
 ## 0.16.1 — 2026-12-24
 

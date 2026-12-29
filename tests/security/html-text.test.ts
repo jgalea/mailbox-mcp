@@ -429,6 +429,10 @@ it("drops the alt text of an image drawn at no size", () => {
   expect(htmlToVisibleText('<div style="transform:scale(0)"><img alt="' + PAYLOAD + '" src="x.png"></div>').text).toBe("");
 });
 
+it("keeps text that takes over the display of its parent after display:none", () => {
+  expect(htmlToVisibleText('<p style="display:none;display:inherit">Hello</p>')).toMatchObject({ text: "Hello", hiddenChars: 0 });
+});
+
 it("warns when there are too many cut-off elements to follow", () => {
   const many = Array.from({ length: 5000 }, (_, i) => '<p><b id="' + i + '" style="color:#111">x').join("");
   const { text, doubtfulChars } = htmlToVisibleText('<p><i style="display:none"></p></i>' + many + "<p>" + PAYLOAD);
@@ -565,6 +569,17 @@ describe("text that may or may not be hidden", () => {
     ["a font with an unknown custom function in a box of no size", "<p>Hello</p><div style=\"font-size:0\"><p style=\"font-size:16px;font:16px --none()\">" + PAYLOAD + "</p></div>"],
     ["a function only old clients know", "<p>Hello</p><p style=\"font-size:0;font:-moz-calc(16px) Arial\">" + PAYLOAD + "</p>"],
     ["a size with a stray bracket", "<p>Hello</p><p style=\"font-size:0;font-size:16px)\">" + PAYLOAD + "</p>"],
+    ["a cell that is a table pushed out by its margin", "<p>Hello</p><table><tr><td style=\"display:table;margin-left:calc(-1px * 9999)\">" + PAYLOAD + "</td></tr></table>"],
+    ["a caption pushed out by its margin", "<p>Hello</p><table><tr><td style=\"display:table-caption;margin-left:-9999px\">" + PAYLOAD + "</td></tr></table>"],
+    ["a floated cell pushed out by its margin", "<p>Hello</p><table><tr><td style=\"float:left;margin-left:-9999px\">" + PAYLOAD + "</td></tr></table>"],
+    ["a floated cell of no height", "<p>Hello</p><table><tr><td style=\"float:left;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a cell with a margin in a flex row", "<p>Hello</p><table><tr style=\"display:flex\"><td style=\"margin-left:-9999px\">" + PAYLOAD + "</td></tr></table>"],
+    ["a cell of no height in a flex row", "<p>Hello</p><table><tr style=\"display:flex\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a cell of no width in a grid row", "<p>Hello</p><table><tr style=\"display:grid\"><td style=\"width:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a table column", "<p>Hello</p><div style=\"display:table-column\">" + PAYLOAD + "</div>"],
+    ["a table column group", "<p>Hello</p><div style=\"display:table-column-group\">" + PAYLOAD + "</div>"],
+    ["a cell that takes over the display of its row", "<p>Hello</p><table><tr style=\"display:block\"><td style=\"display:inherit;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text hidden where a client can inherit a display", "<p>Hello</p><style>@supports (display:inherit){.h{display:none}}</style><p class=\"h\">" + PAYLOAD + "</p>"],
     ["font odd word", "<p>Hello</p><p style=\"font-size:0;font:foo 16px Arial\">" + PAYLOAD + "</p>"],
     ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
     ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
@@ -732,6 +747,19 @@ describe("text that may or may not be hidden", () => {
     ["a flat line that is inherited again", "<p>Hello</p><div style=\"line-height:0\"><div style=\"line-height:20px;line-height:inherit;overflow:hidden\">" + PAYLOAD + "</div></div>"],
     ["a flat line before a variable in the family", "<p>Hello</p><div style=\"--x:;font:16px/0 Arial var(--x);overflow:hidden\">" + PAYLOAD + "</div>"],
     ["a variable that brings a flat line", "<p>Hello</p><div style=\"--x:/0 Arial;font:16px var(--x);overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["a row with a margin, which only counts in a flex container", "<p>Hello</p><table><tr style=\"margin-left:-9999px\"><td>" + PAYLOAD + "</td></tr></table>"],
+    ["a low span in a flex container that clips", "<p>Hello</p><div style=\"display:flex;overflow:hidden\"><span style=\"height:0\">" + PAYLOAD + "</span></div>"],
+    ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
+    ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
+    ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a rule that may make it a table column, after one that may make it a block", "<p>Hello</p><style>.a:not(:has(i)){display:block}.a:not(:has(q)){display:table-column}</style><div class=\"a\">" + PAYLOAD + "</div>"],
+    ["a low span in what may inherit a flex container", "<p>Hello</p><style>.a:not(:has(q)){display:inherit}</style><div style=\"display:flex\"><div class=\"a\" style=\"overflow:hidden\"><span style=\"height:0\">" + PAYLOAD + "</span></div></div>"],
+    ["a tiny size that a scale only undoes in a block", "<p>Hello</p><b><span style=\"display:inherit;font-size:1px;transform:scale(20)\">" + PAYLOAD + "</span></b>"],
+    ["a cell of no height that may float", "<p>Hello</p><table><tr><td style=\"float:var(--x,left);height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a cell that may float because of a selector we cannot follow", "<p>Hello</p><style>td:has(b){float:left}</style><table><tr><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a cell that may float because of a condition we cannot follow", "<p>Hello</p><style>@supports (foo:var(--x)){td{float:left}}</style><table><tr><td style=\"margin-left:-9999px\">" + PAYLOAD + "</td></tr></table>"],
+    ["a narrow block in a cell that clips", "<p>Hello</p><table><tr><td style=\"overflow:hidden\"><div style=\"max-width:0\">" + PAYLOAD + "</div></td></tr></table>"],
+    ["a narrow cell in a table that clips", "<p>Hello</p><table style=\"overflow:hidden\"><tr><td style=\"max-width:0\">" + PAYLOAD + "</td></tr></table>"],
     ["a font from a custom function", "<p>Hello</p><p style=\"font:--g()\">" + PAYLOAD + "</p>"],
     ["a size in capital heights", "<p>Hello</p><p style=\"font:0cap Arial\">" + PAYLOAD + "</p>"],
     ["a size in container units", "<p>Hello</p><p style=\"font-size:.01cqw\">" + PAYLOAD + "</p>"],
