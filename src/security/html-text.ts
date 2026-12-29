@@ -1027,7 +1027,7 @@ function paintsBackground({ backgroundColor, backgroundImage }: Declared): boole
 
 function couldHide(declared: Declared, parent: Style): boolean {
   const clipped: Declared = { position: { value: "absolute", rank: 0 }, clipsOverflow: { value: true, rank: 0 } };
-  return textHidden(computeStyle(parent, "", { ...clipped, ...declared }));
+  return /^table-column/.test(declared.display?.value ?? "") || textHidden(computeStyle(parent, "", { ...clipped, ...declared }));
 }
 
 /** What a rule could do to an element, combined with whatever else is declared for it. */
@@ -1058,7 +1058,7 @@ function doubtfulCase(declared: Declared): Declared {
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (declared.floats?.value) box.floats = declared.floats;
-  if (declared.display && declared.display.value !== "none") box.display = declared.display;
+  if (declared.display && !/^(?:none|inherit)$/.test(declared.display.value)) box.display = declared.display;
   if (Object.keys(box).length) doubt.doubtfulBox = { value: box, rank: 0 };
   const color = declared.color?.value;
   const fill = declared.textFill?.value;
@@ -1330,7 +1330,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   );
   const scale = (get("scale") ?? 1) * (get("transformScale") ?? 1);
   style.scale = finite(parent.scale * (get("zoom") ?? 1) * (inline ? 1 : scale));
-  style.worstScale = finite(parent.worstScale * (get("zoom") ?? 1) * (inline ? Math.min(1, scale) : scale));
+  style.worstScale = finite(parent.worstScale * (get("zoom") ?? 1) * (inline || ownDisplay === "inherit" ? Math.min(1, scale) : scale));
   if (inline && (blockGone || px("textIndent") <= OFF_SCREEN)) style.doubtful = true;
   else if (get("textIndent") !== undefined) style.indent = px("textIndent");
 
