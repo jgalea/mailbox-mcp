@@ -429,6 +429,10 @@ it("drops the alt text of an image drawn at no size", () => {
   expect(htmlToVisibleText('<div style="transform:scale(0)"><img alt="' + PAYLOAD + '" src="x.png"></div>').text).toBe("");
 });
 
+it("keeps text that takes over the display of its parent after display:none", () => {
+  expect(htmlToVisibleText('<p style="display:none;display:inherit">Hello</p>')).toMatchObject({ text: "Hello", hiddenChars: 0 });
+});
+
 it("warns when there are too many cut-off elements to follow", () => {
   const many = Array.from({ length: 5000 }, (_, i) => '<p><b id="' + i + '" style="color:#111">x').join("");
   const { text, doubtfulChars } = htmlToVisibleText('<p><i style="display:none"></p></i>' + many + "<p>" + PAYLOAD);
@@ -574,6 +578,8 @@ describe("text that may or may not be hidden", () => {
     ["a cell of no width in a grid row", "<p>Hello</p><table><tr style=\"display:grid\"><td style=\"width:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
     ["a table column", "<p>Hello</p><div style=\"display:table-column\">" + PAYLOAD + "</div>"],
     ["a table column group", "<p>Hello</p><div style=\"display:table-column-group\">" + PAYLOAD + "</div>"],
+    ["a cell that takes over the display of its row", "<p>Hello</p><table><tr style=\"display:block\"><td style=\"display:inherit;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text hidden where a client can inherit a display", "<p>Hello</p><style>@supports (display:inherit){.h{display:none}}</style><p class=\"h\">" + PAYLOAD + "</p>"],
     ["font odd word", "<p>Hello</p><p style=\"font-size:0;font:foo 16px Arial\">" + PAYLOAD + "</p>"],
     ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
     ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
@@ -744,7 +750,7 @@ describe("text that may or may not be hidden", () => {
     ["a row with a margin, which only counts in a flex container", "<p>Hello</p><table><tr style=\"margin-left:-9999px\"><td>" + PAYLOAD + "</td></tr></table>"],
     ["a low span in a flex container that clips", "<p>Hello</p><div style=\"display:flex;overflow:hidden\"><span style=\"height:0\">" + PAYLOAD + "</span></div>"],
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
-    ["a cell that takes over the display of its row", "<p>Hello</p><table><tr style=\"display:block\"><td style=\"display:inherit;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
     ["a cell of no height that may float", "<p>Hello</p><table><tr><td style=\"float:var(--x,left);height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
     ["a cell that may float because of a selector we cannot follow", "<p>Hello</p><style>td:has(b){float:left}</style><table><tr><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],

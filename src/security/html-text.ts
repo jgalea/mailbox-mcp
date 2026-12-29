@@ -424,9 +424,15 @@ function couldShrink(prop: keyof Props, length: Length): boolean {
 
 const SIZE = /^(?:min|max|width|height|padding|fontSize|lineHeight)/;
 
+/** Sizes and margins count in a block, and flex and grid containers turn their children into blocks as well. */
+function displayReach(display: string): number {
+  return /(?:flex|grid|box)$/.test(display) ? 2 : /^(?:inline|contents|revert|table-(?!caption).*)$/.test(display) ? 0 : 1;
+}
+
 /** Of two boxes that may apply, takes from each what hides more. */
 function worseBox(a: Declared, b: Declared): Declared {
   const box: Declared = { ...a, ...b };
+  if (a.display && b.display && displayReach(a.display.value) > displayReach(b.display.value)) box.display = a.display;
   for (const prop of Object.keys(b) as Array<keyof Props>) {
     const [old, added] = [a[prop]?.value as Length | null | undefined, b[prop]!.value as Length | null];
     if (!old || typeof old !== "object" || !("unit" in old)) continue;
@@ -653,7 +659,7 @@ function setProperty(name: string, v: string, set: Setter): void {
     }
     case "display":
       if (UNRESOLVED.test(v)) return set("doubtful", true);
-      if (v === "inherit") return set("doubtfulBox", { display: { value: "flex", rank: 0 } });
+      if (v === "inherit") set("doubtfulBox", { display: { value: "flex", rank: 0 } });
       return set("display", DISPLAY.test(v) ? v : undefined);
     case "content-visibility":
       if (UNRESOLVED.test(v)) return set("doubtful", true);
@@ -1034,7 +1040,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
   if (declared.floats?.value) assume("floats", true);
-  if (/(?:flex|grid|box)$/.test(declared.display?.value ?? "")) assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
+  if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
   if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
   return worst;
 }
