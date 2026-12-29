@@ -554,6 +554,7 @@ const FONT_PREFIXES = [/^(?:italic|oblique)$/, /^small-caps$/, /^(?:bold|bolder|
 /** Replaced by a value that is only known later. */
 const SUBSTITUTION = new RegExp(String.raw`(?:var|env|attr|if)\(|${CUSTOM_FUNCTION}`);
 const RESERVED_FAMILY = /^(?:inherit|initial|unset|revert|revert-layer|revert-rule|default)$/;
+const NORMAL_LINE: Length = { n: 1.2, unit: "" };
 const FONT_FAMILY = /^(?:"[^"]*"|'[^']*'|var\([^]*\)|(?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*(?: (?:-?[a-z_]|[^\x00-\x7f])(?:[\w-]|[^\x00-\x7f])*)*)$/;
 
 function acceptsFontPrefix(parts: string[]): boolean {
@@ -586,11 +587,12 @@ function setFont(v: string, set: Setter): void {
     const [likely, other] = refused ? [FONT_SIZES.inherit, size] : [size, FONT_SIZES.inherit];
     set("doubtfulBox", { fontSize: { value: other, rank: 0 }, ...(line === undefined && { lineHeight: { value: { n: 0, unit: "px" }, rank: 0 } }) });
     set("fontSize", { ...likely, loose: true });
-    return set("lineHeight", refused ? null : line ?? null);
+    return set("lineHeight", { ...(refused || !line ? NORMAL_LINE : line), loose: true });
   }
   if (refused) {
     // A client ignores this if it is as wrong as it looks.
-    return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: negativeLine ? null : line ?? null, rank: 0 } });
+    const unknownLine = line === undefined && UNRESOLVED.test(linePart);
+    return set("doubtfulBox", { fontSize: { value: size, rank: 0 }, lineHeight: { value: unknownLine ? { n: 0, unit: "px" } : negativeLine ? null : line ?? null, rank: 0 } });
   }
   set("fontSize", size);
   set("lineHeight", line);
@@ -671,12 +673,15 @@ function setProperty(name: string, v: string, set: Setter): void {
       if (UNRESOLVED.test(v) && !parseFontSize(v)) return set("doubtful", true);
       return set("fontSize", parseFontSize(v));
     case "font":
-      if (/^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(v) || defaulting) return set("fontSize", parseFontSize(defaulting ? v : "initial"));
+      if (/^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(v) || defaulting) {
+        if (defaulting && v !== "initial") set("lineHeight", { ...NORMAL_LINE, loose: true });
+        return set("fontSize", parseFontSize(defaulting ? v : "initial"));
+      }
       return setFont(v, set);
     case "line-height": {
       const height = v === "normal" || v === "initial" ? null : parseNumeric(v);
       if (height === undefined && UNRESOLVED.test(v)) set("doubtfulBox", { lineHeight: { value: { n: 0, unit: "px" }, rank: 0 } });
-      return defaulting && v !== "initial" ? undefined : set("lineHeight", height);
+      return set("lineHeight", defaulting && v !== "initial" ? { ...NORMAL_LINE, loose: true } : height);
     }
     case "overflow":
     case "overflow-x":
@@ -1115,7 +1120,7 @@ function mediaApplies(list: string): Verdict {
 function supportsApplies(condition: string): Verdict {
   const [, negated, name, value] = /^(not ?)?\( ?([a-z-]+) ?: ?([^()]+?) ?\)$/.exec(condition.replace(/\s+/g, " ").trim().toLowerCase()) ?? [];
   let known: Verdict;
-  if (/^(?:display|visibility|position)$/.test(name)) setProperty(name, value, (_, parsed) => { if (parsed !== undefined) known = true; });
+  if (/^(?:display|visibility|position)$/.test(name) && !isMisleading(condition, /^$/)) setProperty(name, value, (prop, parsed) => { if (parsed !== undefined && prop !== "doubtful" && prop !== "doubtfulBox") known = true; });
   return negated ? not(known) : known;
 }
 
@@ -1332,6 +1337,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const lineHeight = get("lineHeight");
   if (lineHeight !== undefined) {
     style.flat = !!lineHeight && (lineHeight.unit || lineHeight.calc ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) <= style.fontSize * 0.3;
+    // It may be that of the parent after all.
+    style.flat ||= !!lineHeight?.loose && parent.flat;
   }
   // Pushed out on the other side, it may be clipped there or need scrolling.
   const pushes = ["textIndent", "marginLeft", "marginTop", "paddingLeft", "paddingTop", ...(outOfFlow || position === "relative" ? ["left", "top"] as const : [])] as const;
