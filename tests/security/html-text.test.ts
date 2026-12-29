@@ -730,6 +730,8 @@ describe("text that may or may not be hidden", () => {
     ["a flat line before a malformed variable", "<p>Hello</p><div style=\"line-height:0;font:16px var(x);overflow:hidden\">" + PAYLOAD + "</div>"],
     ["a flat line around an undefined family", "<p>Hello</p><div style=\"line-height:0\"><div style=\"font:16px/1.5 var(--none);overflow:hidden\">" + PAYLOAD + "</div></div>"],
     ["a flat line that is inherited again", "<p>Hello</p><div style=\"line-height:0\"><div style=\"line-height:20px;line-height:inherit;overflow:hidden\">" + PAYLOAD + "</div></div>"],
+    ["a flat line before a variable in the family", "<p>Hello</p><div style=\"--x:;font:16px/0 Arial var(--x);overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["a variable that brings a flat line", "<p>Hello</p><div style=\"--x:/0 Arial;font:16px var(--x);overflow:hidden\">" + PAYLOAD + "</div>"],
     ["a font from a custom function", "<p>Hello</p><p style=\"font:--g()\">" + PAYLOAD + "</p>"],
     ["a size in capital heights", "<p>Hello</p><p style=\"font:0cap Arial\">" + PAYLOAD + "</p>"],
     ["a size in container units", "<p>Hello</p><p style=\"font-size:.01cqw\">" + PAYLOAD + "</p>"],

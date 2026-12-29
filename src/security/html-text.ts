@@ -585,7 +585,10 @@ function setFont(v: string, set: Setter): void {
   if (SUBSTITUTION.test(v)) {
     // A client that finds the result invalid takes the size of the parent, and ignores a malformed function.
     const [likely, other] = refused ? [FONT_SIZES.inherit, size] : [size, FONT_SIZES.inherit];
-    set("doubtfulBox", { fontSize: { value: other, rank: 0 }, ...(line === undefined && { lineHeight: { value: { n: 0, unit: "px" }, rank: 0 } }) });
+    // Right after the size, it may bring a line height.
+    const unknownLine = line === undefined || (linePart === undefined && families.search(SUBSTITUTION) === 0);
+    const otherLine = unknownLine ? { n: 0, unit: "px" } : refused && line;
+    set("doubtfulBox", { fontSize: { value: other, rank: 0 }, ...(otherLine && { lineHeight: { value: otherLine, rank: 0 } }) });
     set("fontSize", { ...likely, loose: true });
     return set("lineHeight", { ...(refused || !line ? NORMAL_LINE : line), loose: true });
   }
