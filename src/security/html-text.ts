@@ -1433,7 +1433,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   if (!Object.keys(declared).length) {
     const contains = parent.blockifies || CELL_ELEMENTS.has(tag);
     return parent.blockifies || parent.mayBlockify || parent.pull || parent.lift || parent.padding || parent.anchored || parent.contains || contains
-      ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, lift: 0, padding: 0, anchored: false, contains, stacks: contains || parent.mayBlockify ? "beside" : "below" }
+      ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, lift: 0, padding: 0, anchored: false, contains, stacks: parent.mayBlockify ? "never" : contains ? "beside" : "below" }
       : parent;
   }
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
@@ -1583,7 +1583,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.roomy &&= !get("height") && !get("maxHeight") && !(lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize))) &&
     !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay) && !get("doubtfulBox");
   style.padding = style.roomy && !inline && (!tablePart || CELL_ELEMENTS.has(tag)) ? Math.max(0, Math.max(0, spare("paddingTop")) + Math.min(0, tablePart ? 0 : spare("marginTop"))) : 0;
-  style.stacks = outOfFlow || !!get("floats") || /^(?:-webkit-)?inline/.test(ownDisplay) ? "never" : parent.blockifies || parent.mayBlockify || (tablePart && CELL_ELEMENTS.has(tag)) || ownDisplay === "table-cell" ? "beside" : "below";
+  style.stacks = outOfFlow || !!get("floats") || /^(?:-webkit-)?inline/.test(ownDisplay) || parent.mayBlockify || /^table-/.test(ownDisplay) ? "never" : parent.blockifies || (tablePart && CELL_ELEMENTS.has(tag)) ? "beside" : "below";
   style.anchored = outOfFlow && !!(get("top") || get("bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth) || (outOfFlow && !!get("mayPush"));
@@ -2039,13 +2039,17 @@ export function htmlToVisibleText(html: string): VisibleText {
     if (el.tag === "table" && /^(?:left|right)$/i.test(el.attrs.get("align")?.trim() ?? "")) el.style = { ...el.style, contains: true, stacks: "never" };
     const flow = stack.at(-1)?.flow ?? newFlow();
     const above = el.style.anchored ? 0 : flow.above;
+    const misplaced = (TABLE_PARTS.has(el.tag) && el.tag !== "table") || CELL_ELEMENTS.has(el.tag) || el.tag === "caption" ? last("@tableRoot") < 0 : el.tag === "form" && last("form") >= 0;
+    if (misplaced) countsRoom = false;
     endLine(el, flow);
     el.flow = el.style.contains ? { ...flow, above, base: above, lineCounted: false } : flow;
-    el.flow.above += el.style.padding;
+    if (countsRoom) el.flow.above += el.style.padding;
     el.start = el.flow.above;
     stack.push(el);
   };
 
+  // Until the markup is such that a client may put it together in another way.
+  let countsRoom = true;
   const endLine = ({ tag, style }: OpenElement, flow: Flow) => {
     if (BLOCK_ELEMENTS.has(tag) && style.roomy && style.stacks === "below") flow.lineCounted = false;
   };
@@ -2155,6 +2159,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     if (!contained && (budget <= 0 || (blocks.length > 8 && blocks[blocks.length - 9] > depth))) return;
     if (formatting[index] === stack[depth]) formatting.splice(index, 1);
     if (contained) return close(depth);
+    countsRoom = false;
     const [target, ...inside] = truncate(depth);
     closedStyle = target.style;
     endLink(target);
@@ -2231,7 +2236,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     }
     if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     // Each line counts once, whatever its size.
-    else if (style.roomy && !flow.lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
+    else if (countsRoom && style.roomy && !flow.lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
       flow.above += Math.min(16, style.fontSize);
       flow.lineCounted = true;
     }
