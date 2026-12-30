@@ -298,8 +298,10 @@ function finite(n: number): number {
 const MATH = /^(?:(?:-webkit-)?calc|min|max|clamp)\(/;
 const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-)?[a-z]*\(|[-+*/,)]/g;
 
+const MAX_MATH = 200;
+
 function parseMath(v: string): Term | undefined {
-  const tokens = (v.length <= 200 && v.match(MATH_TOKEN)) || [];
+  const tokens = (v.length <= MAX_MATH && v.match(MATH_TOKEN)) || [];
   if (tokens.join("") !== v.replace(/ /g, "")) return undefined;
   const invalid: Term = { calc: () => NaN, span: () => [NaN, NaN], kind: "number" };
   let at = 0;
@@ -711,6 +713,7 @@ function setClipPath(v: string, set: Setter): void {
 function setProperty(name: string, v: string, set: Setter): void {
   const defaulting = DEFAULTING.has(v);
   const boxProp = BOX_PROPS.get(name);
+  if ((boxProp || name === "margin" || name === "padding") && splitTopLevel(v, " ").some((part) => part.length > MAX_MATH)) set("doubtful", true);
   if (boxProp && UNRESOLVED.test(v) && !parseLength(v)) return set("doubtfulBox", worstBox(boxProp));
   if (boxProp) return set(boxProp, boxLength(v) ?? (defaulting || isBoxKeyword(name, v) ? null : undefined));
   switch (name) {
@@ -1563,14 +1566,19 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     const wins = start === "top" && get(start) && certain(start);
     return own + Math.min(spare(start), wins ? 0 : -most(end));
   };
-  // Of its own size, we only know that a line is as high as its text, and that few are wider than twice this.
-  const move = (props: readonly MoveProp[], full: number) =>
-    unscaled ? 0 : props.reduce((sum, prop) => sum + (certain(prop) ? px(prop) : get(prop)!.calc ? Math.min(0, ...onScreens(prop)) : Math.min(0, px(prop, 0, full))), 0);
-  style.shiftX += countMove(move(["transformX", "translateX"], 120) + shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
+  // Its own size may be anything, unless the same share of what is around it makes up for the move.
+  const move = (props: readonly MoveProp[], start: "left" | "top") => {
+    if (unscaled) return 0;
+    const share = (prop: BoxProp) => (get(prop)?.unit === "%" ? get(prop)!.n : 0);
+    const back = props.reduce((sum, prop) => sum + share(prop), outOfFlow || position === "relative" ? Math.max(0, share(start)) : 0);
+    return Math.min(0, back) * 6 + props.reduce((sum, prop) => sum + (certain(prop) ? px(prop) : get(prop)!.calc ? Math.min(0, ...onScreens(prop)) : 0), 0);
+  };
+  style.shiftX += countMove(move(["transformX", "translateX"], "left") + shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
   const ownTop = tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop");
   const down = shift(ownTop, "top", "bottom", "marginBottom", "paddingBottom");
-  style.shiftY += countMove(move(["transformY", "translateY"], 120) + down);
-  style.rise += Math.min(0, move(["transformY", "translateY"], style.fontSize * LINE) + (outOfFlow && get("top") && certain("top") ? ownTop + px("top") : down));
+  const moveY = move(["transformY", "translateY"], "top");
+  style.shiftY += countMove(moveY + down);
+  style.rise += Math.min(0, moveY + (outOfFlow && get("top") && certain("top") ? ownTop + px("top") : down));
   // What it holds takes no room for certain in a box of a given height, or when its lines are lower than its text or beside each other.
   style.roomy &&= !get("height") && !get("maxHeight") && !(lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize))) &&
     !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay) && !get("doubtfulBox");
@@ -1599,6 +1607,9 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.anchored ||= worst.anchored;
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
+
+  style.roomy &&= !style.gone && !style.absent && !style.doubtful && (get("zoom") ?? 1) >= 1;
+  if (!style.roomy) style.padding = 0;
 
   const backgroundColor = get("backgroundColor");
   const image = get("backgroundImage");
@@ -1648,13 +1659,13 @@ interface Flow {
 
 const newFlow = (): Flow => ({ pull: 0, lift: 0, above: 0, base: 0 });
 
-/** Whether something this high may be above the top of the page. */
-function aboveThePage(style: Style, { lift, above }: Flow, height: number): boolean {
-  return lift + style.rise < 0 && above + lift + style.rise <= -height;
+/** Whether a line may be above the top of the page. */
+function aboveThePage(style: Style, { lift, above }: Flow): boolean {
+  return lift + style.rise < 0 && above + lift + style.rise <= -style.fontSize * LINE;
 }
 
 function mayBeHidden(style: Style, flow?: Flow): boolean {
-  if (flow && aboveThePage(style, flow, style.fontSize * LINE)) return true;
+  if (flow && aboveThePage(style, flow)) return true;
   if ((flow?.pull ?? 0) + Math.min(style.shiftX + Math.min(0, style.indent), style.shiftY) <= MAYBE_OFF_SCREEN) return true;
   if (style.flat && style.clipped) return true;
   // Some clients leave out what enlarges it.
@@ -2212,22 +2223,15 @@ export function htmlToVisibleText(html: string): VisibleText {
     }
     if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     // Each line counts once, whatever its size.
-    else if (style.roomy && (breaks || !out.length) && raw.trim()) flow.above += Math.min(16, style.fontSize);
+    else if (style.roomy && (breaks || !out.length) && /[^ \t\n\r\f]/.test(decodeEntities(raw))) flow.above += Math.min(16, style.fontSize);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
     shownChars += visibleLength(raw);
   };
 
-  const emitImage = (el: OpenElement) => {
-    const { attrs, declared, style } = el;
+  const emitImage = ({ attrs, declared, style }: OpenElement) => {
     const parent = stack[stack.length - 1];
-    const height = declared.height?.value ?? parseLength((attrs.get("height") ?? "").trim());
-    const known = height && !height.calc && height.unit !== "%" && !height.loose && !declared.maxHeight && !declared.doubtfulBox ? toPx(height, style.fontSize, style.rootFontSize) : 0;
-    if (known && parent.style.roomy && attrs.get("src") && !textHidden(style) && !mayBeHidden(style, parent.flow)) {
-      el.flow.above = known;
-      if (style.stacks === "below" && !/^(?:block|flex|grid|table)$/.test(declared.display?.value ?? "")) el.style = { ...style, stacks: "beside" };
-    }
     const alt = collapse(attrs.get("alt") ?? "").trim();
     if (!alt) return;
     const tiny = (["width", "height"] as const).some((side) => {
@@ -2242,7 +2246,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       hiddenChars += alt.length;
       return;
     }
-    if (style.doubtful || varies || aboveThePage(style, parent.flow, known || style.fontSize * LINE) || parent.flow.pull + Math.min(style.shiftX, style.shiftY) <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
+    if (style.doubtful || varies || aboveThePage(style, parent.flow) || parent.flow.pull + Math.min(style.shiftX, style.shiftY) <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
     write("[image: " + alt + "]");
   };
 

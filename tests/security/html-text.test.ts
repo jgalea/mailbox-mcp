@@ -434,10 +434,10 @@ it.each([
   ["a float, which moves nothing after it", '<div style="float:left;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
   ["an element that is not shown", '<div style="display:none;margin-bottom:-9999px">x</div><p>Hello</p>'],
   ["padding that makes up for the margin", '<div style="padding-bottom:9999px;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
-  ["blocks that overlap a little", '<img src="https://example.com/a.png" height="200">' + '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(5) + "<p>Hello</p>"],
+  ["blocks that overlap a little", '<div style="padding-top:200px"></div>' + '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(5) + "<p>Hello</p>"],
   ["a badge placed from the right", '<div style="position:absolute;right:20px;bottom:20px">&nbsp;</div><p>Hello</p>'],
-  ["a card that overlaps an image", "<img src=\"https://example.com/a.png\" height=\"200\"><div style=\"margin-top:-40px\">Hello</div>"],
-  ["a row that overlaps the rows above it", "<table><tr><td><img src=\"https://example.com/a.png\" height=\"60\"></td></tr><tr><td><img src=\"https://example.com/a.png\" height=\"60\"></td></tr><tr><td><div style=\"margin-top:-30px\">Hello</div></td></tr></table>"],
+  ["a card that overlaps the padding above it", "<div style=\"padding-top:60px\"></div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a row that overlaps the rows above it", "<table><tr><td style=\"padding:20px 0\"></td></tr><tr><td style=\"padding:20px 0\"></td></tr><tr><td><div style=\"margin-top:-30px\">Hello</div></td></tr></table>"],
   ["a block moved up into padding", "<div style=\"padding:40px\"><div style=\"margin-top:-20px\">Hello</div></div>"],
   ["a sidebar pinned to the page", "<div style=\"position:fixed;top:0;bottom:0;padding:15px 0 30px\">Hello</div>"],
   ["a width with a calculation", "<div style=\"width:calc(100% - 40px);overflow:hidden\">Hello</div>"],
@@ -450,6 +450,13 @@ it.each([
 });
 
 it.each([
+  ["a first line pulled up after padding that is not drawn", "<div style=\"display:none;padding-top:80px\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after entities that collapse", "<div>&#32;</div><div>&#32;</div><div>&#32;</div><div>&#32;</div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a first line pulled up after padding drawn small", "<div style=\"zoom:.1\"><div style=\"padding-top:80px\"></div></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a block moved up by its own height", "<div style=\"height:400px;transform:translateY(-50%)\">Hello</div>"],
+  ["a block moved aside by its own width", "<p style=\"transform:translateX(-50%)\">Hello</p>"],
+  ["a padding too long to work out", "<div style=\"padding-left:calc(1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 9999px)\">Hello</div>"],
+  ["a first line pulled up after an image that may not load", "<img src=\"https://example.com/a.png\" height=\"80\" alt=\"\"><div style=\"margin-top:-49px\">Hello</div>"],
   ["a first line moved up a little", "<div style=\"margin-top:-49px\">Hello</div>"],
   ["a first line moved up by its position", "<p style=\"position:relative;top:-30px\">Hello</p>"],
   ["a first line pulled up by a spacer", "<div style=\"margin-bottom:-40px\">&nbsp;</div><p>Hello</p>"],
