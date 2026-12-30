@@ -435,7 +435,7 @@ it.each([
   ["an element that is not shown", '<div style="display:none;margin-bottom:-9999px">x</div><p>Hello</p>'],
   ["padding that makes up for the margin", '<div style="padding-bottom:9999px;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
   ["blocks that overlap a little", '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(5) + "<p>Hello</p>"],
-  ["a badge placed from the right", '<div style="position:absolute;right:200px;bottom:200px">&nbsp;</div><p>Hello</p>'],
+  ["a badge placed from the right", '<div style="position:absolute;right:20px;bottom:20px">&nbsp;</div><p>Hello</p>'],
   ["a block hidden to one side", '<div style="margin-left:-9999px">&nbsp;</div><p>Hello</p>'],
 ])("shows text without a warning after %s", (_, html) => {
   expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 0 });
@@ -771,6 +771,8 @@ describe("text that may or may not be hidden", () => {
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text placed off the page a little at a time", "<p>Hello</p><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\">" + PAYLOAD + "</div></div></div>"],
+    ["text moved by a calculation that depends on the screen", "<p>Hello</p><div style=\"position:relative;right:calc(100% - 500px)\">" + PAYLOAD + "</div>"],
     ["text placed off the side of a phone", "<p>Hello</p><div style=\"position:absolute;right:400px\">" + PAYLOAD + "</div>"],
     ["text squeezed between two edges", "<p>Hello</p><div style=\"position:absolute;left:0;right:9999px;overflow:hidden\">" + PAYLOAD + "</div>"],
     ["text placed far from the edge of a small box", "<p>Hello</p><div style=\"position:relative;width:100px\"><div style=\"position:absolute;right:400px\">" + PAYLOAD + "</div></div>"],

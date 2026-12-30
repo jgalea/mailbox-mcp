@@ -1279,8 +1279,6 @@ interface Style {
   pull: number;
   /** How far it and what surrounds it move to the left and up, zero or less. */
   shiftX: number;
-  /** Inside an element that others are placed against. */
-  positioned: boolean;
   shiftY: number;
   /** Margins inside it do not move what comes after it. */
   contains: boolean;
@@ -1293,7 +1291,7 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, positioned: false, contains: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, contains: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
@@ -1410,7 +1408,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.contains = asBlock || (!!get("clipsOverflow") && !inline && !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay)) || tag === "table" || (CELL_ELEMENTS.has(tag) && tablePart) || /(?:flex|grid|box|table|table-cell|table-caption|inline-block|flow-root)$/.test(ownDisplay);
   // Room only makes up for a margin when its size is certain.
   const certain = (prop: BoxProp) => !(get(prop)?.calc || get(prop)?.loose || get(prop)?.unit === "%");
-  const spare = (prop: BoxProp) => (certain(prop) ? px(prop) : Math.min(0, px(prop)));
+  const onScreens = (prop: BoxProp) => [0, 300, 1200].map((full) => px(prop, 0, full));
+  const spare = (prop: BoxProp) => (certain(prop) ? px(prop) : Math.min(0, ...onScreens(prop)));
   const room = (["height", "maxHeight", "minHeight"] as const).every(certain) ? Math.max(Math.min(px("height"), px("maxHeight", Infinity)), px("minHeight")) : 0;
   const pullY = spare("marginTop") + spare("paddingTop") + spare("marginBottom") + spare("paddingBottom") + room;
   const pullX = spare("marginLeft") + spare("paddingLeft") + spare("marginRight") + spare("paddingRight");
@@ -1418,17 +1417,14 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !((parent.blockifies || parent.mayBlockify) && !outOfFlow)) || ownDisplay === "contents";
   style.pull = still ? 0 : countMove(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
   // Small moves add up from one element to the next.
-  const shift = (start: BoxProp, end: BoxProp, room: number) => {
-    // Of an element inside a positioned one, the room is that of the other, which may be none.
-    if (outOfFlow) return Math.min(0, (parent.positioned ? 0 : room) - px(end));
-    if (position !== "relative") return 0;
-    // Which side wins depends on the direction of the text, and on whether the first is valid.
-    const wins = start === "top" && get(start) && certain(start);
-    return Math.min(spare(start), wins ? 0 : -px(end));
+  const shift = (start: BoxProp, end: BoxProp) => {
+    if (!outOfFlow && position !== "relative") return 0;
+    // What an element is placed against may have no size of its own. Otherwise, which side wins depends on the direction of the text, and on whether the first is valid.
+    const wins = !outOfFlow && start === "top" && get(start) && certain(start);
+    return Math.min(spare(start), wins ? 0 : -Math.max(...onScreens(end)));
   };
-  style.positioned ||= position !== undefined && position !== "static";
-  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right", 300));
-  style.shiftY += countMove((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom", 800));
+  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right"));
+  style.shiftY += countMove((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
@@ -1442,7 +1438,6 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.flat ||= worst.flat;
     style.mayBlockify ||= worst.blockifies || worst.mayBlockify;
     style.pull = Math.min(style.pull, worst.pull);
-    style.positioned ||= worst.positioned;
     style.shiftX = Math.min(style.shiftX, worst.shiftX);
     style.shiftY = Math.min(style.shiftY, worst.shiftY);
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
