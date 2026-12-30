@@ -1427,7 +1427,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     return Math.min(spare(start), wins ? 0 : -px(end));
   };
   style.positioned ||= position !== undefined && position !== "static";
-  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right", 500));
+  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right", 300));
   style.shiftY += countMove((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom", 800));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
