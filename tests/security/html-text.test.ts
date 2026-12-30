@@ -429,6 +429,80 @@ it("drops the alt text of an image drawn at no size", () => {
   expect(htmlToVisibleText('<div style="transform:scale(0)"><img alt="' + PAYLOAD + '" src="x.png"></div>').text).toBe("");
 });
 
+it.each([
+  ["a cell, whose margins stay inside it", '<table><tr><td><p style="margin-top:-9999px">&nbsp;</p></td></tr></table><p>Hello</p>'],
+  ["a float, which moves nothing after it", '<div style="float:left;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
+  ["an element that is not shown", '<div style="display:none;margin-bottom:-9999px">x</div><p>Hello</p>'],
+  ["padding that makes up for the margin", '<div style="padding-bottom:9999px;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
+  ["blocks that overlap a little", '<div style="padding-top:200px"></div>' + '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(5) + "<p>Hello</p>"],
+  ["a badge placed from the right", '<div style="position:absolute;right:20px;bottom:20px">&nbsp;</div><p>Hello</p>'],
+  ["a card that overlaps the padding above it", "<div style=\"padding-top:60px\"></div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a row that overlaps the rows above it", "<table><tr><td style=\"padding:20px 0\"></td></tr><tr><td style=\"padding:20px 0\"></td></tr><tr><td><div style=\"margin-top:-30px\">Hello</div></td></tr></table>"],
+  ["a block moved up into padding", "<div style=\"padding:40px\"><div style=\"margin-top:-20px\">Hello</div></div>"],
+  ["a sidebar pinned to the page", "<div style=\"position:fixed;top:0;bottom:0;padding:15px 0 30px\">Hello</div>"],
+  ["a width with a calculation", "<div style=\"width:calc(100% - 40px);overflow:hidden\">Hello</div>"],
+  ["a font that grows with the screen", "<h1 style=\"font-size:clamp(20px, 4vw, 40px)\">Hello</h1>"],
+  ["a button moved by a pixel", "<a style=\"display:inline-block;transform:translateY(-1px)\">Hello</a>"],
+  ["a block hidden to one side", '<div style="margin-left:-9999px">&nbsp;</div><p>Hello</p>'],
+])("shows text without a warning after %s", (_, html) => {
+  expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 0 });
+});
+
+it.each([
+  ["a first line pulled up after padding that is not drawn", "<div style=\"display:none;padding-top:80px\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after entities that collapse", "<div>&#32;</div><div>&#32;</div><div>&#32;</div><div>&#32;</div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a first line pulled up after padding drawn small", "<div style=\"zoom:.1\"><div style=\"padding-top:80px\"></div></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a block moved up by its own height", "<div style=\"height:400px;transform:translateY(-50%)\">Hello</div>"],
+  ["a block moved aside by its own width", "<p style=\"transform:translateX(-50%)\">Hello</p>"],
+  ["a padding too long to work out", "<div style=\"padding-left:calc(1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 1px + 9999px)\">Hello</div>"],
+  ["a first line pulled up after an image that may not load", "<img src=\"https://example.com/a.png\" height=\"80\" alt=\"\"><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after spaces on one line", "<div>&#160;<b>&#160;</b>&#160;<b>&#160;</b>&#160;<b>&#160;</b></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a tall block moved up by more than what is around it", "<div style=\"position:relative;top:60%;height:400px;transform:translateY(-60%)\">Hello</div>"],
+  ["a wide block moved aside by more than what is around it", "<div style=\"position:relative;left:50%;width:2000px;transform:translateX(-50%)\">Hello</div>"],
+  ["a first line pulled up after letters between blocks shown inline", "a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after letters between blocks out of the flow", "a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after letters between boxes on one line", "a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a box moved back by half of what it holds", "<div style=\"position:absolute;left:50%;transform:translateX(-50%)\"><div style=\"width:2000px\">Hello</div></div>"],
+  ["a first line pulled up after badly nested letters", "<div><b><p>a</b><b><p>a</b><b><p>a</b><b><p>a</b><b><p>a</b><b><p>a</b><b></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after rows outside a table", "<div>a<tr></tr>a<tr></tr>a<tr></tr>a<tr></tr>a<tr></tr></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after padding of a row outside a table", "<tr style=\"display:block;padding-top:80px\"></tr><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after cells outside a table", "<div><span><td>a</td></span><span><td>a</td></span><span><td>a</td></span><span><td>a</td></span><span><td>a</td></span></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after boxes shown as cells", "<div><span><span style=\"display:table-cell\">a</span></span><span><span style=\"display:table-cell\">a</span></span><span><span style=\"display:table-cell\">a</span></span><span><span style=\"display:table-cell\">a</span></span><span><span style=\"display:table-cell\">a</span></span></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after nested forms", "<form><div>a<form></form>a<form></form>a<form></form>a<form></form>a<form></form></div></form><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after letters between rows", "<table>a<tr></tr>a<tr></tr>a<tr></tr>a<tr></tr>a<tr></tr></table><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after padding in an old flexible box", "<div style=\"display:-webkit-box\"><div><div style=\"padding-top:20px\"></div></div><div><div style=\"padding-top:20px\"></div></div><div><div style=\"padding-top:20px\"></div></div><div><div style=\"padding-top:20px\"></div></div></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after padding in a box shown as a row", "<div style=\"display:table-row\"><div style=\"display:table-cell\"><div style=\"padding-top:20px\"></div></div><div style=\"display:table-cell\"><div style=\"padding-top:20px\"></div></div><div style=\"display:table-cell\"><div style=\"padding-top:20px\"></div></div><div style=\"display:table-cell\"><div style=\"padding-top:20px\"></div></div></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after cells shown as blocks", "<table><tr><td style=\"display:block;float:left\">a</td><td>b</td><td style=\"display:block;float:left\">a</td><td>b</td><td style=\"display:block;float:left\">a</td><td>b</td><td style=\"display:block;float:left\">a</td><td>b</td></tr></table><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after lines in columns", "<div style=\"column-count:5\">a<br>b<br>c<br>d<br>e</div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after spaces between rows", "<table>&nbsp;<tr></tr>&nbsp;<tr></tr>&nbsp;<tr></tr>&nbsp;<tr></tr>&nbsp;<tr></tr></table><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after cells that span rows", "<table><tr><td rowspan=\"9\">a</td></tr><tr><td rowspan=\"9\">a</td></tr><tr><td rowspan=\"9\">a</td></tr><tr><td rowspan=\"9\">a</td></tr><tr><td rowspan=\"9\">a</td></tr></table><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after columns of a rule that may not apply", "<style>.a:not(:has(q)){column-count:5}</style><div class=\"a\">a<br>b<br>c<br>d<br>e</div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a float with columns that may be pulled away", "<b style=\"margin-left:-200px;float:var(--f,left);column-count:1\">Hello</b>"],
+  ["a first line moved up a little", "<div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line moved up by its position", "<p style=\"position:relative;top:-30px\">Hello</p>"],
+  ["a first line pulled up by a spacer", "<div style=\"margin-bottom:-40px\">&nbsp;</div><p>Hello</p>"],
+  ["a line moved up past the only one above it", "<div>Hi</div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a line moved up beside lines that float", "<div style=\"float:right\">a<br>b<br>c<br>d<br>e</div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a line moved up after lines in a box without height", "<div style=\"height:0\">a<br>b<br>c<br>d<br>e</div><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a line moved up after cells side by side", "<table><tr><td>a</td><td>b</td><td>c</td><td>d</td></tr></table><div style=\"margin-top:-40px\">Hello</div>"],
+  ["a first line moved up by a rule that may not apply", "<style>.a:not(:has(q)){margin-top:-49px}</style><div class=\"a\">Hello</div>"],
+])("warns about %s", (_, html) => {
+  const result = htmlToVisibleText(html);
+  expect(result.text).toContain("Hello");
+  expect(result.doubtfulChars).toBe(5);
+});
+
+it("warns instead of working out a calculation for every size of text", () => {
+  const sizes = Array.from({ length: 8 }, (_, i) => "min(" + i + "px, 1%)").join(" + ");
+  const html = "<style>.a{font-size:1.001em;margin-left:calc(" + sizes + ")}</style>" + '<div class="a">'.repeat(3000) + "Hello";
+  expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 5 });
+});
+
+it("shows text in columns with negative gutters without a warning", () => {
+  const html = '<div style="margin:0 -15px"><div style="padding:0 15px">'.repeat(8) + "Hello";
+  expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 0 });
+});
+
 it("keeps text that takes over the display of its parent after display:none", () => {
   expect(htmlToVisibleText('<p style="display:none;display:inherit">Hello</p>')).toMatchObject({ text: "Hello", hiddenChars: 0 });
 });
@@ -580,6 +654,8 @@ describe("text that may or may not be hidden", () => {
     ["a table column group", "<p>Hello</p><div style=\"display:table-column-group\">" + PAYLOAD + "</div>"],
     ["a cell that takes over the display of its row", "<p>Hello</p><table><tr style=\"display:block\"><td style=\"display:inherit;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
     ["text hidden where a client can inherit a display", "<p>Hello</p><style>@supports (display:inherit){.h{display:none}}</style><p class=\"h\">" + PAYLOAD + "</p>"],
+    ["a tiny size in an inline element, which no scale enlarges", "<p>Hello</p><div style=\"display:inline;transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div>"],
+    ["a tiny size in an element without a box, which no scale enlarges", "<p>Hello</p><div style=\"display:contents;transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div>"],
     ["font odd word", "<p>Hello</p><p style=\"font-size:0;font:foo 16px Arial\">" + PAYLOAD + "</p>"],
     ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
     ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
@@ -752,6 +828,54 @@ describe("text that may or may not be hidden", () => {
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text moved away on some screens only", "<p>Hello</p><div style=\"margin-left:min(0px, max((100% - 390px) * 99, (370px - 100%) * 99))\">" + PAYLOAD + "</div>"],
+    ["text indented away on some screens only", "<p>Hello</p><div style=\"text-indent:min(0px, max((100% - 390px) * 99, (370px - 100%) * 99))\">" + PAYLOAD + "</div>"],
+    ["text pushed away on some screens only", "<p>Hello</p><div style=\"position:relative;left:max(0px, min((100% - 370px) * 99, (390px - 100%) * 99))\">" + PAYLOAD + "</div>"],
+    ["text cut off on some screens only", "<p>Hello</p><div style=\"overflow:hidden;width:max(0px, min(100%, max((100% - 390px) * 99, (370px - 100%) * 99)))\">" + PAYLOAD + "</div>"],
+    ["text shrunk on some screens only", "<p>Hello</p><div style=\"font-size:max(0px, min(16px, max((100vw - 390px), (370px - 100vw))))\">" + PAYLOAD + "</div>"],
+    ["text moved away on some screens by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){margin-left:min(0px, max((100% - 390px) * 99, (370px - 100%) * 99))}</style><div class=\"a\">" + PAYLOAD + "</div>"],
+    ["text moved by a transform on some screens only", "<p>Hello</p><div style=\"transform:translateX(min(0px, max((100vw - 390px) * 99, (370px - 100vw) * 99)))\">" + PAYLOAD + "</div>"],
+    ["text moved by several small transforms", "<p>Hello</p><div style=\"transform:translateX(-90px)\"><div style=\"transform:translateX(-90px)\"><div style=\"transform:translateX(-90px)\"><div style=\"transform:translateX(-90px)\"><div style=\"transform:translateX(-90px)\"><div style=\"transform:translateX(-90px)\">" + PAYLOAD + "</div></div></div></div></div></div>"],
+    ["text moved by several small translations", "<p>Hello</p><div style=\"translate:-90px\"><div style=\"translate:-90px\"><div style=\"translate:-90px\"><div style=\"translate:-90px\"><div style=\"translate:-90px\"><div style=\"translate:-90px\">" + PAYLOAD + "</div></div></div></div></div></div>"],
+    ["text moved by a margin and a transform", "<p>Hello</p><div style=\"margin-left:-60px\"><div style=\"transform:translateX(-60px)\">" + PAYLOAD + "</div></div>"],
+    ["text moved by a transform in the size of its font", "<p>Hello</p><div style=\"font-size:60px;transform:translateX(-5em)\">" + PAYLOAD + "</div>"],
+    ["text moved by small transforms of a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){transform:translateX(-90px)}</style><div class=\"a\"><div class=\"a\"><div class=\"a\"><div class=\"a\"><div class=\"a\"><div class=\"a\">" + PAYLOAD + "</div></div></div></div></div></div>"],
+    ["text pushed a little at a time by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){margin-right:90px}</style><div class=\"a\" style=\"position:absolute;right:0\"><div class=\"a\" style=\"position:absolute;right:0\"><div class=\"a\" style=\"position:absolute;right:0\"><div class=\"a\" style=\"position:absolute;right:0\"><div class=\"a\" style=\"position:absolute;right:0\"><div class=\"a\" style=\"position:absolute;right:0\">" + PAYLOAD + "</div></div></div></div></div></div>"],
+    ["text pushed by a margin in the size of its font", "<p>Hello</p><style>.a:not(:has(q)){margin-right:5em}</style><div class=\"a\" style=\"position:absolute;right:0;font-size:90px\">" + PAYLOAD + "</div>"],
+    ["text placed from the bottom with an invalid margin", "<p>Hello</p><div style=\"position:absolute;bottom:900px;margin-bottom:-900\">" + PAYLOAD + "</div>"],
+    ["text pushed by the margin of a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){margin-right:900px}</style><div class=\"a\" style=\"position:absolute;right:0\">" + PAYLOAD + "</div>"],
+    ["text placed by one rule and pulled back by another that may not apply", "<p>Hello</p><style>.a:not(:has(q)){right:900px}.a:has(q){margin-right:-900px}</style><div class=\"a\" style=\"position:absolute\">" + PAYLOAD + "</div>"],
+    ["text placed from the right, with a margin on the left", "<p>Hello</p><div style=\"position:absolute;right:900px;margin-left:900px\">" + PAYLOAD + "</div>"],
+    ["text placed from the right by its margin", "<p>Hello</p><div style=\"position:absolute;right:0;margin-right:900px\">" + PAYLOAD + "</div>"],
+    ["text placed off the page a little at a time", "<p>Hello</p><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\">" + PAYLOAD + "</div></div></div>"],
+    ["text moved by a calculation that depends on the screen", "<p>Hello</p><div style=\"position:relative;right:calc(100% - 500px)\">" + PAYLOAD + "</div>"],
+    ["text placed off the side of a phone", "<p>Hello</p><div style=\"position:absolute;right:400px\">" + PAYLOAD + "</div>"],
+    ["text squeezed between two edges", "<p>Hello</p><div style=\"position:absolute;left:0;right:9999px;overflow:hidden\">" + PAYLOAD + "</div>"],
+    ["text placed far from the edge of a small box", "<p>Hello</p><div style=\"position:relative;width:100px\"><div style=\"position:absolute;right:400px\">" + PAYLOAD + "</div></div>"],
+    ["text moved up where the other side may be invalid", "<p>Hello</p><div style=\"position:relative;top:1;bottom:9999px\">" + PAYLOAD + "</div>"],
+    ["text pulled up by many small overlaps", "<p>Hello</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a margin that only a maximum height answers", "<p>Hello</p><div style=\"margin-bottom:-9999px;max-height:9999px\">&nbsp;</div><p>" + PAYLOAD + "</p>"],
+    ["text placed far from the right edge", "<p>Hello</p><div style=\"position:absolute;right:9999px\">" + PAYLOAD + "</div>"],
+    ["text moved from the right in a right-to-left message", "<p>Hello</p><div dir=\"rtl\"><div style=\"position:relative;left:0;right:300px\">" + PAYLOAD + "</div></div>"],
+    ["text moved aside by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){position:relative;left:-150px}</style><div class=\"a\">" + PAYLOAD + "</div>"],
+    ["text pulled up in what may be a flex container", "<p>Hello</p><style>.a:not(:has(q)){margin-top:-9999px}</style><span style=\"display:inherit\"><div class=\"a\">&nbsp;</div>" + PAYLOAD + "</span>"],
+    ["text pulled up inside an inline element that cannot clip", "<p>Hello</p><b><div style=\"display:inline;overflow:hidden\"><p style=\"margin-top:-9999px\">&nbsp;</p></div></b><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a margin that a height may not make up for", "<p>Hello</p><div style=\"margin-bottom:-9999px;height:calc(100% + 9999px)\">&nbsp;</div><p>" + PAYLOAD + "</p>"],
+    ["text moved up a little at a time", "<p>Hello</p><div style=\"margin-top:-150px\"><div style=\"margin-top:-150px\"><div style=\"margin-top:-150px\">" + PAYLOAD + "</div></div></div>"],
+    ["text moved aside a little at a time", "<p>Hello</p><div style=\"margin-left:-150px\"><div style=\"position:relative;left:-150px\">" + PAYLOAD + "</div></div>"],
+    ["text moved up from below", "<p>Hello</p><div style=\"position:relative;bottom:300px\">" + PAYLOAD + "</div>"],
+    ["a float without a width, which runs off the side", "<p>Hello</p><span style=\"float:right;width:0\">" + PAYLOAD + "</span>"],
+    ["a float that moves up along with an empty block", "<p>Hello</p><div style=\"margin-bottom:-9999px\"><div style=\"float:left\">" + PAYLOAD + "</div></div>"],
+    ["text pulled up by the block before it", "<p>Hello</p><p style=\"margin-top:-9999px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by the bottom margin of the block before it", "<p>Hello</p><p style=\"margin:0 0 -9999px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a block inside the one before it", "<p>Hello</p><div><p style=\"margin-top:-9999px\">&nbsp;</p></div><p>" + PAYLOAD + "</p>"],
+    ["text pulled up in steps", "<p>Hello</p><p style=\"margin-bottom:-150px\">&nbsp;</p><p style=\"margin-bottom:-150px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a line", "<p>Hello</p><hr style=\"margin-bottom:-9999px\"><p>" + PAYLOAD + "</p>"],
+    ["text pulled aside on the same line", "<p>Hello</p><span style=\"margin-left:-9999px\">&nbsp;</span>" + PAYLOAD + ""],
+    ["text pulled aside in a flex container", "<p>Hello</p><div style=\"display:flex\"><div style=\"margin-left:-9999px\">&nbsp;</div><div>" + PAYLOAD + "</div></div>"],
+    ["text pulled up by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){margin-top:-9999px}</style><p class=\"a\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text moved up by less than a screen", "<p>Hello</p><p style=\"margin-top:-400px\">" + PAYLOAD + "</p>"],
+    ["a tiny size that a scale on an unknown display may not undo", "<p>Hello</p><style>.a:not(:has(q)){display:inherit}</style><b><div class=\"a\" style=\"transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div></b>"],
     ["a rule that may make it a table column, after one that may make it a block", "<p>Hello</p><style>.a:not(:has(i)){display:block}.a:not(:has(q)){display:table-column}</style><div class=\"a\">" + PAYLOAD + "</div>"],
     ["a low span in what may inherit a flex container", "<p>Hello</p><style>.a:not(:has(q)){display:inherit}</style><div style=\"display:flex\"><div class=\"a\" style=\"overflow:hidden\"><span style=\"height:0\">" + PAYLOAD + "</span></div></div>"],
     ["a tiny size that a scale only undoes in a block", "<p>Hello</p><b><span style=\"display:inherit;font-size:1px;transform:scale(20)\">" + PAYLOAD + "</span></b>"],
