@@ -429,6 +429,16 @@ it("drops the alt text of an image drawn at no size", () => {
   expect(htmlToVisibleText('<div style="transform:scale(0)"><img alt="' + PAYLOAD + '" src="x.png"></div>').text).toBe("");
 });
 
+it.each([
+  ["a cell, whose margins stay inside it", '<table><tr><td><p style="margin-top:-9999px">&nbsp;</p></td></tr></table><p>Hello</p>'],
+  ["a float, which moves nothing after it", '<div style="float:left;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
+  ["an element that is not shown", '<div style="display:none;margin-bottom:-9999px">x</div><p>Hello</p>'],
+  ["padding that makes up for the margin", '<div style="padding-bottom:9999px;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
+  ["a block hidden to one side", '<div style="margin-left:-9999px">&nbsp;</div><p>Hello</p>'],
+])("shows text without a warning after %s", (_, html) => {
+  expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 0 });
+});
+
 it("keeps text that takes over the display of its parent after display:none", () => {
   expect(htmlToVisibleText('<p style="display:none;display:inherit">Hello</p>')).toMatchObject({ text: "Hello", hiddenChars: 0 });
 });
@@ -580,6 +590,8 @@ describe("text that may or may not be hidden", () => {
     ["a table column group", "<p>Hello</p><div style=\"display:table-column-group\">" + PAYLOAD + "</div>"],
     ["a cell that takes over the display of its row", "<p>Hello</p><table><tr style=\"display:block\"><td style=\"display:inherit;height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
     ["text hidden where a client can inherit a display", "<p>Hello</p><style>@supports (display:inherit){.h{display:none}}</style><p class=\"h\">" + PAYLOAD + "</p>"],
+    ["a tiny size in an inline element, which no scale enlarges", "<p>Hello</p><div style=\"display:inline;transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div>"],
+    ["a tiny size in an element without a box, which no scale enlarges", "<p>Hello</p><div style=\"display:contents;transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div>"],
     ["font odd word", "<p>Hello</p><p style=\"font-size:0;font:foo 16px Arial\">" + PAYLOAD + "</p>"],
     ["an element cut off by a block inside a paragraph", "<p>Hello</p><p><b style=\"display:none\"><div>" + PAYLOAD + "</div></b></p>"],
     ["an element cut off by the end of its parent", "<p>Hello</p><div><b style=\"display:none\"></div>" + PAYLOAD + ""],
@@ -752,6 +764,18 @@ describe("text that may or may not be hidden", () => {
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["a float without a width, which runs off the side", "<p>Hello</p><span style=\"float:right;width:0\">" + PAYLOAD + "</span>"],
+    ["a float that moves up along with an empty block", "<p>Hello</p><div style=\"margin-bottom:-9999px\"><div style=\"float:left\">" + PAYLOAD + "</div></div>"],
+    ["text pulled up by the block before it", "<p>Hello</p><p style=\"margin-top:-9999px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by the bottom margin of the block before it", "<p>Hello</p><p style=\"margin:0 0 -9999px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a block inside the one before it", "<p>Hello</p><div><p style=\"margin-top:-9999px\">&nbsp;</p></div><p>" + PAYLOAD + "</p>"],
+    ["text pulled up in steps", "<p>Hello</p><p style=\"margin-bottom:-150px\">&nbsp;</p><p style=\"margin-bottom:-150px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a line", "<p>Hello</p><hr style=\"margin-bottom:-9999px\"><p>" + PAYLOAD + "</p>"],
+    ["text pulled aside on the same line", "<p>Hello</p><span style=\"margin-left:-9999px\">&nbsp;</span>" + PAYLOAD + ""],
+    ["text pulled aside in a flex container", "<p>Hello</p><div style=\"display:flex\"><div style=\"margin-left:-9999px\">&nbsp;</div><div>" + PAYLOAD + "</div></div>"],
+    ["text pulled up by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){margin-top:-9999px}</style><p class=\"a\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text moved up by less than a screen", "<p>Hello</p><p style=\"margin-top:-400px\">" + PAYLOAD + "</p>"],
+    ["a tiny size that a scale on an unknown display may not undo", "<p>Hello</p><style>.a:not(:has(q)){display:inherit}</style><b><div class=\"a\" style=\"transform:scale(20)\"><span style=\"display:inline-block;transform:scale(.05)\">" + PAYLOAD + "</span></div></b>"],
     ["a rule that may make it a table column, after one that may make it a block", "<p>Hello</p><style>.a:not(:has(i)){display:block}.a:not(:has(q)){display:table-column}</style><div class=\"a\">" + PAYLOAD + "</div>"],
     ["a low span in what may inherit a flex container", "<p>Hello</p><style>.a:not(:has(q)){display:inherit}</style><div style=\"display:flex\"><div class=\"a\" style=\"overflow:hidden\"><span style=\"height:0\">" + PAYLOAD + "</span></div></div>"],
     ["a tiny size that a scale only undoes in a block", "<p>Hello</p><b><span style=\"display:inherit;font-size:1px;transform:scale(20)\">" + PAYLOAD + "</span></b>"],

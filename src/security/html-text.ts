@@ -360,11 +360,13 @@ function toPx({ n, unit, calc }: Length, em: number, rem: number, full = em): nu
 
 type BoxProp =
   | "height" | "maxHeight" | "minHeight" | "width" | "maxWidth" | "minWidth" | "left" | "top" | "right" | "bottom" | "textIndent"
-  | "marginLeft" | "marginTop" | "paddingLeft" | "paddingTop" | "paddingRight" | "paddingBottom";
+  | "marginLeft" | "marginTop" | "marginRight" | "marginBottom" | "paddingLeft" | "paddingTop" | "paddingRight" | "paddingBottom";
 const BOX_PROPS = new Map(words(
   "height max-height min-height width max-width min-width left top right bottom text-indent " +
-  "margin-left margin-top padding-left padding-top padding-right padding-bottom",
+  "margin-left margin-top margin-right margin-bottom padding-left padding-top padding-right padding-bottom",
 ).map((name) => [name, name.replace(/-(.)/, (_, ch: string) => ch.toUpperCase()) as BoxProp]));
+
+const MARGINS = ["marginTop", "marginRight", "marginBottom", "marginLeft"] as const;
 
 /** Each hides an element by itself, whatever the others say. */
 const BLOCK_HIDERS = ["transformedAway", "movedAway", "contentHidden"] as const;
@@ -647,15 +649,14 @@ function setProperty(name: string, v: string, set: Setter): void {
       const parts = splitTopLevel(v, " ");
       const sides = parts.map((side) => boxLength(side) ?? (name === "margin" && side === "auto" ? null : undefined));
       if (!defaulting && (parts.length > 4 || sides.includes(undefined))) {
-        if (name === "margin" && UNRESOLVED.test(v)) set("doubtfulBox", { ...worstBox("marginTop"), ...worstBox("marginLeft") });
+        if (name === "margin" && UNRESOLVED.test(v)) for (const side of MARGINS) set("doubtfulBox", worstBox(side));
         return;
       }
       const [top = null, right = top, bottom = top, left = right] = sides;
       set(name === "margin" ? "marginTop" : "paddingTop", top);
       set(name === "margin" ? "marginLeft" : "paddingLeft", left);
-      if (name === "margin") return;
-      set("paddingRight", right);
-      return set("paddingBottom", bottom);
+      set(name === "margin" ? "marginRight" : "paddingRight", right);
+      return set(name === "margin" ? "marginBottom" : "paddingBottom", bottom);
     }
     case "display":
       if (UNRESOLVED.test(v)) return set("doubtful", true);
@@ -1030,6 +1031,11 @@ function couldHide(declared: Declared, parent: Style): boolean {
   return /^table-column/.test(declared.display?.value ?? "") || textHidden(computeStyle(parent, "", { ...clipped, ...declared }));
 }
 
+/** Whether a margin is one that moves what comes after the element. */
+function pullsBack(margin?: Length | null): margin is Length {
+  return !!margin && (!!margin.calc || toPx(margin, 16, 16, 600) <= -50);
+}
+
 /** What a rule could do to an element, combined with whatever else is declared for it. */
 function worstCase(declared: Declared): Declared {
   const worst: Declared = {};
@@ -1039,6 +1045,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.color || declared.textFill) assume("recolored", true);
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
+  for (const side of MARGINS) if (pullsBack(declared[side]?.value)) assume(side, declared[side]!.value);
   if (declared.floats?.value) assume("floats", true);
   if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
   if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
@@ -1055,6 +1062,7 @@ function doubtfulCase(declared: Declared): Declared {
     const length = declared[prop]?.value;
     if (length && toPx(length, 16, 16, 600) <= 1) box[prop] = { value: length, rank: 0 };
   }
+  for (const side of MARGINS) if (pullsBack(declared[side]?.value)) box[side] = declared[side];
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (declared.floats?.value) box.floats = declared.floats;
@@ -1258,6 +1266,12 @@ interface Style {
   /** A flex or grid container, which turns its children into blocks. */
   blockifies: boolean;
   mayBlockify: boolean;
+  /** Not drawn, and takes up no room. */
+  absent: boolean;
+  /** How far its margins move what comes after it, zero or less. */
+  pull: number;
+  /** Margins inside it do not move what comes after it. */
+  contains: boolean;
   doubtful: boolean;
   doubtfulColors?: Paint[];
   doubtfulFills?: Paint[];
@@ -1267,12 +1281,14 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, contains: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
 const OFF_SCREEN = -999;
+/** Far enough to be off the screen when little comes before it. */
+const MAYBE_OFF_SCREEN = -200;
 /** Too narrow for more than a letter or two. */
 const NARROW = 16;
 
@@ -1281,7 +1297,7 @@ function textPaint(style: Style): Paint | null {
 }
 
 function computeStyle(parent: Style, tag: string, declared: Declared): Style {
-  if (!Object.keys(declared).length) return parent.blockifies || parent.mayBlockify ? { ...parent, blockifies: false, mayBlockify: false } : parent;
+  if (!Object.keys(declared).length) return parent.blockifies || parent.mayBlockify || parent.pull || parent.contains ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, contains: parent.blockifies || CELL_ELEMENTS.has(tag) } : parent;
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
   const style: Style = { ...parent };
 
@@ -1329,8 +1345,11 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     (outOfFlow && get("clipRect")) || get("clipPath")
   );
   const scale = (get("scale") ?? 1) * (get("transformScale") ?? 1);
-  style.scale = finite(parent.scale * (get("zoom") ?? 1) * (inline ? 1 : scale));
-  style.worstScale = finite(parent.worstScale * (get("zoom") ?? 1) * (inline || ownDisplay === "inherit" ? Math.min(1, scale) : scale));
+  // Nor do they to anything else shown inline or without a box.
+  const unscaled = inline || (!asBlock && /^(?:inline|initial|unset|inline flow|ruby|ruby-text)$/.test(ownDisplay)) || ownDisplay === "contents";
+  style.scale = finite(parent.scale * (get("zoom") ?? 1) * (unscaled ? 1 : scale));
+  // What enlarges it may not apply, so it never makes up for what shrinks it.
+  style.worstScale = finite(parent.worstScale * Math.min(1, get("zoom") ?? 1) * Math.min(1, scale));
   if (inline && (blockGone || px("textIndent") <= OFF_SCREEN)) style.doubtful = true;
   else if (get("textIndent") !== undefined) style.indent = px("textIndent");
 
@@ -1358,7 +1377,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= NARROW ||
     (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && (get(prop)!.n < 5 || parent.zeroHeight));
   style.doubtful ||= !!get("doubtful") || !!(clips && (sliver || style.zeroWidth)) || !!(cellGone && get("clipsOverflow")) || (parent.clipped && (style.zeroHeight || outOfFlow));
-  style.doubtful ||= (parent.shrunk && style.zeroWidth) || (tablePart && (Math.min(...margins) <= OFF_SCREEN || !!(get("clipsOverflow") && sliver)));
+  style.doubtful ||= (parent.shrunk && style.zeroWidth) || ((!inline || asBlock) && Math.min(...offsets) <= MAYBE_OFF_SCREEN) || (asBlock && px("marginRight") <= MAYBE_OFF_SCREEN) || (tablePart && (Math.min(...margins) <= OFF_SCREEN || !!(get("clipsOverflow") && sliver)));
   if (!inline && Math.min(...widths) < Infinity && !style.zeroWidth) style.shrunk = false;
   else if (get("clipsOverflow")) style.shrunk ||= asBlock || CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag) || /^(?:inline-|table)/.test(ownDisplay);
   const lineHeight = get("lineHeight");
@@ -1372,6 +1391,16 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (get(prop)?.unit === "%" && get(prop)!.n >= 100)) ||
     px("marginLeft") + px("paddingLeft") >= -OFF_SCREEN || px("marginTop") + px("paddingTop") >= -OFF_SCREEN ||
     ((outOfFlow || position === "relative") && (["right", "bottom"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n <= -100));
+  style.absent ||= ownDisplay === "none";
+  style.contains = asBlock || !!get("clipsOverflow") || tag === "table" || (CELL_ELEMENTS.has(tag) && tablePart) || /(?:flex|grid|box|table|table-cell|table-caption|inline-block|flow-root)$/.test(ownDisplay);
+  const room = heightIn();
+  const pullY = margins[1] + px("marginBottom") + px("paddingBottom") + (room < Infinity ? room : 0);
+  const pullX = margins[0] + px("marginRight") + px("paddingRight");
+  const inRow = parent.blockifies || parent.mayBlockify || inline || /^(?:-webkit-)?inline|^(?:initial|unset|inherit|ruby)/.test(ownDisplay);
+  const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !(parent.blockifies && !outOfFlow)) || ownDisplay === "contents";
+  style.pull = still ? 0 : Math.min(0, inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0);
+  // What it holds may move along, or run off the side of a float that has no width.
+  style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
   if (box) {
     const worst = computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box });
@@ -1382,6 +1411,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.shrunk ||= worst.shrunk;
     style.flat ||= worst.flat;
     style.mayBlockify ||= worst.blockifies || worst.mayBlockify;
+    style.pull = Math.min(style.pull, worst.pull);
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
 
@@ -1632,6 +1662,8 @@ interface OpenElement {
   marksFormatting?: boolean;
   /** How much text had been shown before it. */
   shownBefore: number;
+  /** Shared by all elements that the same margins move. */
+  flow: { pull: number };
 }
 
 // Caps the work hostile markup could make quadratic: matching selectors and
@@ -1765,7 +1797,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     const previous = parent?.lastChild;
     const id = attrs.get("id");
     const classes = new Set((attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
-    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous, shownBefore: shownChars };
+    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous, shownBefore: shownChars, flow: { pull: 0 } };
     if (sheet.usesSiblings) el.previous = previous;
     if (parent && (previous || parent.tag !== "body" || !METADATA.has(tag))) parent.lastChild = el;
     for (const [key, tags] of GROUPS) if (tags.has(tag)) el.keys.push(key);
@@ -1786,13 +1818,17 @@ export function htmlToVisibleText(html: string): VisibleText {
       else openAt.set(key, [stack.length]);
     }
     el.open = true;
+    const flow = stack.at(-1)?.flow ?? { pull: 0 };
+    el.flow = el.style.contains ? { pull: flow.pull } : flow;
     stack.push(el);
   };
 
   const truncate = (depth: number): OpenElement[] => {
     const removed = stack.splice(depth);
-    for (const el of removed) {
+    for (const [i, el] of removed.entries()) {
       el.open = false;
+      const parent = removed[i - 1] ?? stack.at(-1);
+      if (parent) parent.flow.pull += el.style.pull;
       for (const key of el.keys) openAt.get(key)!.pop();
     }
     for (let i = removed.length - 1; i >= 0; i--) if (removed[i].marksFormatting) while (formatting.length && formatting.pop());
@@ -1950,12 +1986,12 @@ export function htmlToVisibleText(html: string): VisibleText {
 
   const emitText = (raw: string) => {
     const complete = (TABLE_PARTS.has(stack[stack.length - 1].tag) && !raw.trim()) || reopenFormatting();
-    const { style, tag, attrs } = stack[stack.length - 1];
+    const { style, tag, attrs, flow } = stack[stack.length - 1];
     if (textHidden(style)) {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (!complete || mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
+    if (!complete || flow.pull <= MAYBE_OFF_SCREEN || mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
@@ -1973,7 +2009,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       hiddenChars += alt.length;
       return;
     }
-    if (style.doubtful) doubtfulChars += alt.length;
+    if (style.doubtful || stack[stack.length - 1].flow.pull <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
     write("[image: " + alt + "]");
   };
 
@@ -1992,7 +2028,10 @@ export function htmlToVisibleText(html: string): VisibleText {
         if (/^(https?:|mailto:)/i.test(href)) el.link = { href, mark: out.length, textMark: textWrites };
       }
     }
-    if (VOID_ELEMENTS.has(tag)) return;
+    if (VOID_ELEMENTS.has(tag)) {
+      stack[stack.length - 1].flow.pull += el.style.pull;
+      return;
+    }
     push(el);
     if (FORMATTING.has(tag)) addFormatting(el);
     el.marksFormatting = MARKERS.has(tag);
