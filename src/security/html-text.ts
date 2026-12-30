@@ -775,6 +775,16 @@ function setProperty(name: string, v: string, set: Setter): void {
     case "float":
       if (UNRESOLVED.test(v)) return set("doubtfulBox", { floats: { value: true, rank: 0 } });
       return set("floats", /^(?:left|right|inline-start|inline-end)$/.test(v) || (v === "none" || defaulting ? false : undefined));
+    case "columns":
+    case "column-count":
+    case "column-width":
+    case "-webkit-columns":
+    case "-webkit-column-count":
+    case "-webkit-column-width":
+    case "writing-mode":
+    case "-webkit-writing-mode":
+      // Its lines may stand side by side.
+      return set("doubtfulBox", { floats: { value: false, rank: 0 } });
     case "position":
       if (UNRESOLVED.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
       return set("position", /^(?:static|relative|absolute|fixed|sticky)$/.test(v) || defaulting ? v : undefined);
@@ -1393,8 +1403,6 @@ interface Style {
   roomy: boolean;
   /** Certain room above what it holds. */
   padding: number;
-  /** Where its content stands next to that of what comes before it. */
-  stacks: "below" | "beside" | "never";
   /** Placed against something else than what comes before it. */
   anchored: boolean;
   shiftY: number;
@@ -1409,7 +1417,7 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, lift: 0, rise: 0, roomy: true, padding: 0, stacks: "below", anchored: false, contains: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, lift: 0, rise: 0, roomy: true, padding: 0, anchored: false, contains: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
@@ -1432,8 +1440,8 @@ function textPaint(style: Style): Paint | null {
 function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   if (!Object.keys(declared).length) {
     const contains = parent.blockifies || CELL_ELEMENTS.has(tag);
-    return parent.blockifies || parent.mayBlockify || parent.pull || parent.lift || parent.padding || parent.anchored || parent.contains || contains
-      ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, lift: 0, padding: 0, anchored: false, contains, stacks: parent.mayBlockify ? "never" : contains ? "beside" : "below" }
+    return parent.blockifies || parent.mayBlockify || parent.pull || parent.lift || parent.padding || parent.anchored || parent.contains || contains || tag === "details"
+      ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, lift: 0, padding: 0, anchored: false, contains, roomy: parent.roomy && !parent.blockifies && !parent.mayBlockify && tag !== "details" }
       : parent;
   }
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
@@ -1579,11 +1587,11 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const moveY = move(["transformY", "translateY"]);
   style.shiftY += countMove(moveY + down);
   style.rise += Math.min(0, moveY + (outOfFlow && get("top") && certain("top") ? ownTop + px("top") : down));
-  // What it holds takes no room for certain in a box of a given height, or when its lines are lower than its text or beside each other.
-  style.roomy &&= !get("height") && !get("maxHeight") && !(lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize))) &&
-    !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay) && !get("doubtfulBox");
-  style.padding = style.roomy && !inline && (!tablePart || CELL_ELEMENTS.has(tag)) ? Math.max(0, Math.max(0, spare("paddingTop")) + Math.min(0, tablePart ? 0 : spare("marginTop"))) : 0;
-  style.stacks = outOfFlow || !!get("floats") || /^(?:-webkit-)?inline/.test(ownDisplay) || parent.mayBlockify || /^table-/.test(ownDisplay) ? "never" : parent.blockifies || (tablePart && CELL_ELEMENTS.has(tag)) ? "beside" : "below";
+  // Only plain blocks, tables and cells of the height of what they hold are sure to push down what comes after them.
+  const plain = CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag) ? ownDisplay === "revert" : /^(?:revert|block|flow-root|list-item)$/.test(ownDisplay);
+  const lowLines = lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize));
+  style.roomy &&= plain && !asBlock && !parent.mayBlockify && !get("height") && !get("maxHeight") && !lowLines && !get("doubtfulBox") && tag !== "details";
+  style.padding = style.roomy && (CELL_ELEMENTS.has(tag) || (BLOCK_ELEMENTS.has(tag) && !TABLE_PARTS.has(tag))) ? Math.max(0, Math.max(0, spare("paddingTop")) + Math.min(0, tablePart ? 0 : spare("marginTop"))) : 0;
   style.anchored = outOfFlow && !!(get("top") || get("bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth) || (outOfFlow && !!get("mayPush"));
@@ -1603,7 +1611,6 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.lift = Math.min(style.lift, worst.lift);
     style.rise = Math.min(style.rise, worst.rise);
     style.roomy &&= worst.roomy;
-    if (worst.stacks !== "below") style.stacks = "never";
     style.anchored ||= worst.anchored;
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
@@ -2036,11 +2043,11 @@ export function htmlToVisibleText(html: string): VisibleText {
       else openAt.set(key, [stack.length]);
     }
     el.open = true;
-    if (el.tag === "table" && /^(?:left|right)$/i.test(el.attrs.get("align")?.trim() ?? "")) el.style = { ...el.style, contains: true, stacks: "never" };
+    if (el.tag === "table" && /^(?:left|right)$/i.test(el.attrs.get("align")?.trim() ?? "")) el.style = { ...el.style, contains: true, roomy: false, padding: 0 };
     const flow = stack.at(-1)?.flow ?? newFlow();
     const above = el.style.anchored ? 0 : flow.above;
     const misplaced = (TABLE_PARTS.has(el.tag) && el.tag !== "table") || CELL_ELEMENTS.has(el.tag) || el.tag === "caption" ? last("@tableRoot") < 0 : el.tag === "form" && last("form") >= 0;
-    if (misplaced) countsRoom = false;
+    if (misplaced || outsideCells(el.tag)) countsRoom = false;
     endLine(el, flow);
     el.flow = el.style.contains ? { ...flow, above, base: above, lineCounted: false } : flow;
     if (countsRoom) el.flow.above += el.style.padding;
@@ -2050,18 +2057,20 @@ export function htmlToVisibleText(html: string): VisibleText {
 
   // Until the markup is such that a client may put it together in another way.
   let countsRoom = true;
+  /** Whether a client moves this out of the table it is in. */
+  const outsideCells = (tag: string) => TABLE_PARTS.has(stack.at(-1)?.tag ?? "") && !TABLE_PARTS.has(tag) && !CELL_ELEMENTS.has(tag) && !/^(?:caption|colgroup|col|style|script|template)$/.test(tag);
   const endLine = ({ tag, style }: OpenElement, flow: Flow) => {
-    if (BLOCK_ELEMENTS.has(tag) && style.roomy && style.stacks === "below") flow.lineCounted = false;
+    if (BLOCK_ELEMENTS.has(tag) && style.roomy) flow.lineCounted = false;
   };
 
   const leave = (el: OpenElement, { flow, start }: OpenElement) => {
     flow.pull += el.style.pull;
     flow.lift += el.style.lift;
     endLine(el, flow);
-    if (el.flow === flow || el.style.stacks === "never" || el.style.gone) return;
-    // Only the highest of what stands side by side counts.
+    if (el.flow === flow) return;
+    // Only the highest of the cells side by side counts.
     const room = el.flow.above - el.flow.base;
-    flow.above = el.style.stacks === "beside" ? Math.max(flow.above, start + room) : flow.above + room;
+    flow.above = CELL_ELEMENTS.has(el.tag) ? Math.max(flow.above, start + room) : flow.above + room;
   };
 
   const truncate = (depth: number): OpenElement[] => {
@@ -2236,6 +2245,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     }
     if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     // Each line counts once, whatever its size.
+    else if (outsideCells("") && raw.trim()) countsRoom = false;
     else if (countsRoom && style.roomy && !flow.lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
       flow.above += Math.min(16, style.fontSize);
       flow.lineCounted = true;
