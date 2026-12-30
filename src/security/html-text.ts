@@ -400,6 +400,8 @@ interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HID
   doubtfulFills: Paint[];
   doubtfulBackgrounds: Paint[];
   doubtfulBox: Declared;
+  /** A rule that may not apply puts space on the right of the element, or below it. */
+  mayPush: boolean;
   /** Perhaps coloured by a rule there was no budget left to check. */
   recolored: boolean;
   backgroundColor: Paint | null;
@@ -1041,6 +1043,13 @@ function displaces(offset?: Length | null): boolean {
   return !!offset && (!!offset.calc || Math.abs(toPx(offset, 16, 16, 600)) >= -OVERLAP);
 }
 
+function pushesInward(declared: Declared): boolean {
+  return (["marginRight", "marginBottom", "paddingRight", "paddingBottom"] as const).some((prop) => {
+    const length = declared[prop]?.value;
+    return !!length && (!!length.calc || toPx(length, 16, 16, 1200) >= -MAYBE_OFF_SCREEN);
+  });
+}
+
 /** What a rule could do to an element, combined with whatever else is declared for it. */
 function worstCase(declared: Declared): Declared {
   const worst: Declared = {};
@@ -1052,6 +1061,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.position) assume("position", "absolute");
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) assume(side, declared[side]!.value);
   if (OFFSETS.some((side) => displaces(declared[side]?.value))) assume("doubtful", true);
+  if (pushesInward(declared)) assume("mayPush", true);
   if (declared.floats?.value) assume("floats", true);
   if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
   if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
@@ -1072,6 +1082,7 @@ function doubtfulCase(declared: Declared): Declared {
   for (const side of OFFSETS) if (displaces(declared[side]?.value)) box[side] = declared[side];
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
+  if (pushesInward(declared)) box.mayPush = { value: true, rank: 0 };
   if (declared.floats?.value) box.floats = declared.floats;
   if (declared.display && !/^(?:none|inherit)$/.test(declared.display.value)) box.display = declared.display;
   if (Object.keys(box).length) doubt.doubtfulBox = { value: box, rank: 0 };
@@ -1419,8 +1430,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   // Small moves add up from one element to the next.
   const most = (prop: BoxProp) => Math.max(...onScreens(prop));
   const shift = (own: number, start: BoxProp, end: BoxProp, margin: BoxProp, padding: BoxProp) => {
-    // What an element is placed against may have no size of its own.
-    if (outOfFlow) return Math.min(own + spare(start), get(end) ? -most(end) - most(margin) - most(padding) : 0);
+    // What an element is placed against may have no size of its own, and a margin that pulls it back may not apply.
+    if (outOfFlow) return Math.min(own + spare(start), get(end) ? -most(end) - Math.max(0, most(margin)) - Math.max(0, most(padding)) : 0);
     if (position !== "relative") return own;
     // Which side wins depends on the direction of the text, and on whether the first is valid.
     const wins = start === "top" && get(start) && certain(start);
@@ -1429,7 +1440,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.shiftX += countMove(shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
   style.shiftY += countMove(shift(tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop"), "top", "bottom", "marginBottom", "paddingBottom"));
   // What it holds may move along, or run off the side of a float that has no width.
-  style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
+  style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth) || (outOfFlow && !!get("mayPush"));
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
   if (box) {
     const worst = computeStyle(parent, tag, { ...declared, doubtfulBox: undefined, ...box });
