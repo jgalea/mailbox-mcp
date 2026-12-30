@@ -771,6 +771,8 @@ describe("text that may or may not be hidden", () => {
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text placed from the right, with a margin on the left", "<p>Hello</p><div style=\"position:absolute;right:900px;margin-left:900px\">" + PAYLOAD + "</div>"],
+    ["text placed from the right by its margin", "<p>Hello</p><div style=\"position:absolute;right:0;margin-right:900px\">" + PAYLOAD + "</div>"],
     ["text placed off the page a little at a time", "<p>Hello</p><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\"><div style=\"position:absolute;left:-90px\">" + PAYLOAD + "</div></div></div>"],
     ["text moved by a calculation that depends on the screen", "<p>Hello</p><div style=\"position:relative;right:calc(100% - 500px)\">" + PAYLOAD + "</div>"],
     ["text placed off the side of a phone", "<p>Hello</p><div style=\"position:absolute;right:400px\">" + PAYLOAD + "</div>"],

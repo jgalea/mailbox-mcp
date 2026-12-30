@@ -1417,14 +1417,17 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !((parent.blockifies || parent.mayBlockify) && !outOfFlow)) || ownDisplay === "contents";
   style.pull = still ? 0 : countMove(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
   // Small moves add up from one element to the next.
-  const shift = (start: BoxProp, end: BoxProp) => {
-    if (!outOfFlow && position !== "relative") return 0;
-    // What an element is placed against may have no size of its own. Otherwise, which side wins depends on the direction of the text, and on whether the first is valid.
-    const wins = !outOfFlow && start === "top" && get(start) && certain(start);
-    return Math.min(spare(start), wins ? 0 : -Math.max(...onScreens(end)));
+  const most = (prop: BoxProp) => Math.max(...onScreens(prop));
+  const shift = (own: number, start: BoxProp, end: BoxProp, margin: BoxProp, padding: BoxProp) => {
+    // What an element is placed against may have no size of its own.
+    if (outOfFlow) return Math.min(own + spare(start), get(end) ? -most(end) - most(margin) - most(padding) : 0);
+    if (position !== "relative") return own;
+    // Which side wins depends on the direction of the text, and on whether the first is valid.
+    const wins = start === "top" && get(start) && certain(start);
+    return own + Math.min(spare(start), wins ? 0 : -most(end));
   };
-  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right"));
-  style.shiftY += countMove((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom"));
+  style.shiftX += countMove(shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
+  style.shiftY += countMove(shift(tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop"), "top", "bottom", "marginBottom", "paddingBottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
