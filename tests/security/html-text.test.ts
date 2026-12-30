@@ -442,7 +442,6 @@ it.each([
   ["a sidebar pinned to the page", "<div style=\"position:fixed;top:0;bottom:0;padding:15px 0 30px\">Hello</div>"],
   ["a width with a calculation", "<div style=\"width:calc(100% - 40px);overflow:hidden\">Hello</div>"],
   ["a font that grows with the screen", "<h1 style=\"font-size:clamp(20px, 4vw, 40px)\">Hello</h1>"],
-  ["a block centred by a transform", "<div style=\"position:relative;left:50%;transform:translateX(-50%)\">Hello</div>"],
   ["a button moved by a pixel", "<a style=\"display:inline-block;transform:translateY(-1px)\">Hello</a>"],
   ["a block hidden to one side", '<div style="margin-left:-9999px">&nbsp;</div><p>Hello</p>'],
 ])("shows text without a warning after %s", (_, html) => {
@@ -460,6 +459,10 @@ it.each([
   ["a first line pulled up after spaces on one line", "<div>&#160;<b>&#160;</b>&#160;<b>&#160;</b>&#160;<b>&#160;</b></div><div style=\"margin-top:-49px\">Hello</div>"],
   ["a tall block moved up by more than what is around it", "<div style=\"position:relative;top:60%;height:400px;transform:translateY(-60%)\">Hello</div>"],
   ["a wide block moved aside by more than what is around it", "<div style=\"position:relative;left:50%;width:2000px;transform:translateX(-50%)\">Hello</div>"],
+  ["a first line pulled up after letters between blocks shown inline", "a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div>a<div style=\"display:inline\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after letters between blocks out of the flow", "a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div>a<div style=\"position:absolute\"></div><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a first line pulled up after letters between boxes on one line", "a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span>a<span style=\"display:inline-block\"><div>b</div></span><div style=\"margin-top:-49px\">Hello</div>"],
+  ["a box moved back by half of what it holds", "<div style=\"position:absolute;left:50%;transform:translateX(-50%)\"><div style=\"width:2000px\">Hello</div></div>"],
   ["a first line moved up a little", "<div style=\"margin-top:-49px\">Hello</div>"],
   ["a first line moved up by its position", "<p style=\"position:relative;top:-30px\">Hello</p>"],
   ["a first line pulled up by a spacer", "<div style=\"margin-bottom:-40px\">&nbsp;</div><p>Hello</p>"],

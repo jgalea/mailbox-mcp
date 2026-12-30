@@ -1566,18 +1566,17 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     const wins = start === "top" && get(start) && certain(start);
     return own + Math.min(spare(start), wins ? 0 : -most(end));
   };
-  // Its own size may be anything. The same share of what is around it makes up for the move only if it cannot be wider than that.
+  // Its own size may be anything, so nothing makes up for a share of it.
   const share = (prop: BoxProp) => (get(prop)?.unit === "%" ? get(prop)!.n : 0);
-  const fits = (outOfFlow || position === "relative") && !get("width") && !get("minWidth") && px("paddingLeft", 0, "high") + px("paddingRight", 0, "high") <= 100;
-  const move = (props: readonly MoveProp[], shareAround: number) => {
+  const move = (props: readonly MoveProp[]) => {
     if (unscaled) return 0;
-    const back = props.reduce((sum, prop) => sum + share(prop), shareAround);
+    const back = props.reduce((sum, prop) => sum + share(prop), 0);
     return Math.min(0, back) * 6 + props.reduce((sum, prop) => sum + (certain(prop) ? px(prop) : get(prop)!.calc ? Math.min(0, ...onScreens(prop)) : 0), 0);
   };
-  style.shiftX += countMove(move(["transformX", "translateX"], fits ? Math.max(0, share("left")) : 0) + shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
+  style.shiftX += countMove(move(["transformX", "translateX"]) + shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
   const ownTop = tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop");
   const down = shift(ownTop, "top", "bottom", "marginBottom", "paddingBottom");
-  const moveY = move(["transformY", "translateY"], 0);
+  const moveY = move(["transformY", "translateY"]);
   style.shiftY += countMove(moveY + down);
   style.rise += Math.min(0, moveY + (outOfFlow && get("top") && certain("top") ? ownTop + px("top") : down));
   // What it holds takes no room for certain in a box of a given height, or when its lines are lower than its text or beside each other.
@@ -1656,9 +1655,11 @@ interface Flow {
   above: number;
   /** What stood above it where it began. */
   base: number;
+  /** Whether "above" has the line that is being written. */
+  lineCounted: boolean;
 }
 
-const newFlow = (): Flow => ({ pull: 0, lift: 0, above: 0, base: 0 });
+const newFlow = (): Flow => ({ pull: 0, lift: 0, above: 0, base: 0, lineCounted: false });
 
 /** Whether a line may be above the top of the page. */
 function aboveThePage(style: Style, { lift, above }: Flow): boolean {
@@ -1910,9 +1911,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     gap = "";
     indented = false;
   };
-  let lineCounted = false;
   const lineBreak = (total: number) => {
-    lineCounted = false;
     breaks = total;
     gap = "";
     indented = false;
@@ -2040,15 +2039,21 @@ export function htmlToVisibleText(html: string): VisibleText {
     if (el.tag === "table" && /^(?:left|right)$/i.test(el.attrs.get("align")?.trim() ?? "")) el.style = { ...el.style, contains: true, stacks: "never" };
     const flow = stack.at(-1)?.flow ?? newFlow();
     const above = el.style.anchored ? 0 : flow.above;
-    el.flow = el.style.contains ? { ...flow, above, base: above } : flow;
+    endLine(el, flow);
+    el.flow = el.style.contains ? { ...flow, above, base: above, lineCounted: false } : flow;
     el.flow.above += el.style.padding;
     el.start = el.flow.above;
     stack.push(el);
   };
 
+  const endLine = ({ tag, style }: OpenElement, flow: Flow) => {
+    if (BLOCK_ELEMENTS.has(tag) && style.roomy && style.stacks === "below") flow.lineCounted = false;
+  };
+
   const leave = (el: OpenElement, { flow, start }: OpenElement) => {
     flow.pull += el.style.pull;
     flow.lift += el.style.lift;
+    endLine(el, flow);
     if (el.flow === flow || el.style.stacks === "never" || el.style.gone) return;
     // Only the highest of what stands side by side counts.
     const room = el.flow.above - el.flow.base;
@@ -2226,9 +2231,9 @@ export function htmlToVisibleText(html: string): VisibleText {
     }
     if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     // Each line counts once, whatever its size.
-    else if (style.roomy && !lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
+    else if (style.roomy && !flow.lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
       flow.above += Math.min(16, style.fontSize);
-      lineCounted = true;
+      flow.lineCounted = true;
     }
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
