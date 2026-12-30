@@ -434,7 +434,8 @@ it.each([
   ["a float, which moves nothing after it", '<div style="float:left;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
   ["an element that is not shown", '<div style="display:none;margin-bottom:-9999px">x</div><p>Hello</p>'],
   ["padding that makes up for the margin", '<div style="padding-bottom:9999px;margin-bottom:-9999px">&nbsp;</div><p>Hello</p>'],
-  ["blocks that overlap a little", '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(10) + "<p>Hello</p>"],
+  ["blocks that overlap a little", '<div style="margin-bottom:-30px">&nbsp;</div>'.repeat(5) + "<p>Hello</p>"],
+  ["a badge placed from the right", '<div style="position:absolute;right:300px;bottom:200px">&nbsp;</div><p>Hello</p>'],
   ["a block hidden to one side", '<div style="margin-left:-9999px">&nbsp;</div><p>Hello</p>'],
 ])("shows text without a warning after %s", (_, html) => {
   expect(htmlToVisibleText(html)).toMatchObject({ text: "Hello", doubtfulChars: 0 });
@@ -770,6 +771,10 @@ describe("text that may or may not be hidden", () => {
     ["a low cell in a row that may be a flex container", "<p>Hello</p><style>tr:not(:has(q)){display:flex}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in a row that may be a flex container, then may be a block", "<p>Hello</p><style>tr:not(:has(q)){display:flex}tr:not(:has(i)){display:block}</style><div style=\"overflow:hidden\"><table><tr><td style=\"height:0\">" + PAYLOAD + "</td></tr></table></div>"],
     ["a low cell in an old flexible box", "<p>Hello</p><table><tr style=\"display:-webkit-box\"><td style=\"height:0;overflow:hidden\">" + PAYLOAD + "</td></tr></table>"],
+    ["text pulled up by many small overlaps", "<p>Hello</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p style=\"margin-bottom:-49px\">&nbsp;</p><p>" + PAYLOAD + "</p>"],
+    ["text pulled up by a margin that only a maximum height answers", "<p>Hello</p><div style=\"margin-bottom:-9999px;max-height:9999px\">&nbsp;</div><p>" + PAYLOAD + "</p>"],
+    ["text placed far from the right edge", "<p>Hello</p><div style=\"position:absolute;right:9999px\">" + PAYLOAD + "</div>"],
+    ["text moved from the right in a right-to-left message", "<p>Hello</p><div dir=\"rtl\"><div style=\"position:relative;left:0;right:300px\">" + PAYLOAD + "</div></div>"],
     ["text moved aside by a rule that may not apply", "<p>Hello</p><style>.a:not(:has(q)){position:relative;left:-150px}</style><div class=\"a\">" + PAYLOAD + "</div>"],
     ["text pulled up in what may be a flex container", "<p>Hello</p><style>.a:not(:has(q)){margin-top:-9999px}</style><span style=\"display:inherit\"><div class=\"a\">&nbsp;</div>" + PAYLOAD + "</span>"],
     ["text pulled up inside an inline element that cannot clip", "<p>Hello</p><b><div style=\"display:inline;overflow:hidden\"><p style=\"margin-top:-9999px\">&nbsp;</p></div></b><p>" + PAYLOAD + "</p>"],

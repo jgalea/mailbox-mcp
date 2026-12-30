@@ -367,6 +367,7 @@ const BOX_PROPS = new Map(words(
 ).map((name) => [name, name.replace(/-(.)/, (_, ch: string) => ch.toUpperCase()) as BoxProp]));
 
 const MARGINS = ["marginTop", "marginRight", "marginBottom", "marginLeft"] as const;
+const OFFSETS = ["left", "top", "right", "bottom"] as const;
 
 /** Each hides an element by itself, whatever the others say. */
 const BLOCK_HIDERS = ["transformedAway", "movedAway", "contentHidden"] as const;
@@ -1036,6 +1037,10 @@ function pullsBack(margin?: Length | null): margin is Length {
   return !!margin && (!!margin.calc || toPx(margin, 16, 16, 600) <= OVERLAP);
 }
 
+function displaces(offset?: Length | null): boolean {
+  return !!offset && (!!offset.calc || Math.abs(toPx(offset, 16, 16, 600)) >= -OVERLAP);
+}
+
 /** What a rule could do to an element, combined with whatever else is declared for it. */
 function worstCase(declared: Declared): Declared {
   const worst: Declared = {};
@@ -1046,6 +1051,7 @@ function worstCase(declared: Declared): Declared {
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) assume(side, declared[side]!.value);
+  if (OFFSETS.some((side) => displaces(declared[side]?.value))) assume("doubtful", true);
   if (declared.floats?.value) assume("floats", true);
   if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
   if (declared.doubtful || declared.doubtfulBox || declared.color?.value === "inherit" || /^(?:inherit|currentcolor)$/.test(String(declared.textFill?.value))) assume("doubtful", true);
@@ -1063,10 +1069,7 @@ function doubtfulCase(declared: Declared): Declared {
     if (length && toPx(length, 16, 16, 600) <= 1) box[prop] = { value: length, rank: 0 };
   }
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) box[side] = declared[side];
-  for (const side of ["left", "top", "right", "bottom"] as const) {
-    const length = declared[side]?.value;
-    if (length && (length.calc || Math.abs(toPx(length, 16, 16, 600)) >= -OVERLAP)) box[side] = declared[side];
-  }
+  for (const side of OFFSETS) if (displaces(declared[side]?.value)) box[side] = declared[side];
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (declared.floats?.value) box.floats = declared.floats;
@@ -1296,9 +1299,9 @@ const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: 
 const OFF_SCREEN = -999;
 /** Far enough to be off the screen when little comes before it. */
 const MAYBE_OFF_SCREEN = -100;
-/** Smaller moves are overlaps, as designs use them. */
+/** Smaller moves are overlaps, as designs use them, so they count for half. */
 const OVERLAP = -50;
-const beyondOverlap = (move: number): number => (move <= OVERLAP ? move : 0);
+const countMove = (move: number): number => Math.min(0, move <= OVERLAP ? move : move / 2);
 /** Too narrow for more than a letter or two. */
 const NARROW = 16;
 
@@ -1406,16 +1409,19 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   // Room only makes up for a margin when its size is certain.
   const certain = (prop: BoxProp) => !(get(prop)?.calc || get(prop)?.loose || get(prop)?.unit === "%");
   const spare = (prop: BoxProp) => (certain(prop) ? px(prop) : Math.min(0, px(prop)));
-  const room = (["height", "maxHeight", "minHeight"] as const).every(certain) ? heightIn() : 0;
-  const pullY = spare("marginTop") + spare("paddingTop") + spare("marginBottom") + spare("paddingBottom") + (room < Infinity ? room : 0);
+  const room = (["height", "maxHeight", "minHeight"] as const).every(certain) ? Math.max(Math.min(px("height"), px("maxHeight", Infinity)), px("minHeight")) : 0;
+  const pullY = spare("marginTop") + spare("paddingTop") + spare("marginBottom") + spare("paddingBottom") + room;
   const pullX = spare("marginLeft") + spare("paddingLeft") + spare("marginRight") + spare("paddingRight");
   const inRow = parent.blockifies || parent.mayBlockify || inline || /^(?:-webkit-)?inline|^(?:initial|unset|inherit|ruby)/.test(ownDisplay);
   const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !((parent.blockifies || parent.mayBlockify) && !outOfFlow)) || ownDisplay === "contents";
-  style.pull = still ? 0 : beyondOverlap(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
+  style.pull = still ? 0 : countMove(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
   // Small moves add up from one element to the next.
-  const shift = (start: BoxProp, end: BoxProp) => (position !== "relative" ? 0 : get(start) ? spare(start) : -px(end));
-  style.shiftX += beyondOverlap((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right"));
-  style.shiftY += beyondOverlap((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom"));
+  const shift = (start: BoxProp, end: BoxProp, room: number) => {
+    if (outOfFlow) return get(start) ? 0 : Math.min(0, room - px(end));
+    return position !== "relative" ? 0 : Math.min(get(start) ? spare(start) : Infinity, get(end) && (start === "left" || !get(start)) ? -px(end) : Infinity, get(start) || get(end) ? Infinity : 0);
+  };
+  style.shiftX += countMove((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right", 500));
+  style.shiftY += countMove((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom", 800));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
