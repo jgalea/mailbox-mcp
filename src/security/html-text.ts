@@ -469,6 +469,8 @@ interface Props extends Record<BoxProp, Length | null>, Record<(typeof BLOCK_HID
   doubtfulFills: Paint[];
   doubtfulBackgrounds: Paint[];
   doubtfulBox: Declared;
+  /** Its lines may stand beside each other. */
+  sideBySide: boolean;
   /** A rule that may not apply puts space on the right of the element, or below it. */
   mayPush: boolean;
   /** Perhaps coloured by a rule there was no budget left to check. */
@@ -784,7 +786,7 @@ function setProperty(name: string, v: string, set: Setter): void {
     case "writing-mode":
     case "-webkit-writing-mode":
       // Its lines may stand side by side.
-      return set("doubtfulBox", { floats: { value: false, rank: 0 } });
+      return set("sideBySide", true);
     case "position":
       if (UNRESOLVED.test(v)) return set("doubtfulBox", { position: { value: "absolute", rank: 0 } });
       return set("position", /^(?:static|relative|absolute|fixed|sticky)$/.test(v) || defaulting ? v : undefined);
@@ -1165,6 +1167,7 @@ function worstCase(declared: Declared): Declared {
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) assume(side, declared[side]!.value);
   if (OFFSETS.some((side) => displaces(declared[side]?.value)) || MOVES.some((prop) => movesBack(declared[prop]?.value))) assume("doubtful", true);
   if ([...BOX_PROPS.values(), "fontSize" as const, "lineHeight" as const].some((prop) => declared[prop]?.value?.calc)) assume("doubtful", true);
+  if (declared.sideBySide) assume("sideBySide", true);
   if (pushesInward(declared)) assume("mayPush", true);
   if (declared.floats?.value) assume("floats", true);
   if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
@@ -1188,6 +1191,7 @@ function doubtfulCase(declared: Declared): Declared {
   for (const side of OFFSETS) if (displaces(declared[side]?.value)) box[side] = declared[side];
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
+  if (declared.sideBySide) doubt.sideBySide = declared.sideBySide;
   if (pushesInward(declared)) box.mayPush = { value: true, rank: 0 };
   if (declared.floats?.value) box.floats = declared.floats;
   if (declared.display && !/^(?:none|inherit)$/.test(declared.display.value)) box.display = declared.display;
@@ -1590,7 +1594,7 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   // Only plain blocks, tables and cells of the height of what they hold are sure to push down what comes after them.
   const plain = CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag) ? ownDisplay === "revert" : /^(?:revert|block|flow-root|list-item)$/.test(ownDisplay);
   const lowLines = lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize));
-  style.roomy &&= plain && !asBlock && !parent.mayBlockify && !get("height") && !get("maxHeight") && !lowLines && !get("doubtfulBox") && tag !== "details";
+  style.roomy &&= plain && !asBlock && !parent.mayBlockify && !get("height") && !get("maxHeight") && !lowLines && !get("doubtfulBox") && !get("sideBySide") && tag !== "details";
   style.padding = style.roomy && (CELL_ELEMENTS.has(tag) || (BLOCK_ELEMENTS.has(tag) && !TABLE_PARTS.has(tag))) ? Math.max(0, Math.max(0, spare("paddingTop")) + Math.min(0, tablePart ? 0 : spare("marginTop"))) : 0;
   style.anchored = outOfFlow && !!(get("top") || get("bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
@@ -2047,7 +2051,8 @@ export function htmlToVisibleText(html: string): VisibleText {
     const flow = stack.at(-1)?.flow ?? newFlow();
     const above = el.style.anchored ? 0 : flow.above;
     const misplaced = (TABLE_PARTS.has(el.tag) && el.tag !== "table") || CELL_ELEMENTS.has(el.tag) || el.tag === "caption" ? last("@tableRoot") < 0 : el.tag === "form" && last("form") >= 0;
-    if (misplaced || outsideCells(el.tag)) countsRoom = false;
+    // Cells that span rows need not make any of them higher.
+    if (misplaced || outsideCells(el.tag) || (CELL_ELEMENTS.has(el.tag) && (el.attrs.get("rowspan") ?? "1").trim() !== "1")) countsRoom = false;
     endLine(el, flow);
     el.flow = el.style.contains ? { ...flow, above, base: above, lineCounted: false } : flow;
     if (countsRoom) el.flow.above += el.style.padding;
@@ -2237,7 +2242,7 @@ export function htmlToVisibleText(html: string): VisibleText {
   };
 
   const emitText = (raw: string) => {
-    const complete = (TABLE_PARTS.has(stack[stack.length - 1].tag) && !raw.trim()) || reopenFormatting();
+    const complete = (TABLE_PARTS.has(stack[stack.length - 1].tag) && !/[^ \t\n\r\f]/.test(raw)) || reopenFormatting();
     const { style, tag, attrs, flow } = stack[stack.length - 1];
     if (textHidden(style)) {
       if (!style.silent) hiddenChars += visibleLength(raw);
@@ -2245,7 +2250,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     }
     if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     // Each line counts once, whatever its size.
-    else if (outsideCells("") && raw.trim()) countsRoom = false;
+    else if (outsideCells("") && /[^ \t\n\r\f]/.test(raw)) countsRoom = false;
     else if (countsRoom && style.roomy && !flow.lineCounted && /[^ \t\n\r\f]/.test(decodeEntities(raw))) {
       flow.above += Math.min(16, style.fontSize);
       flow.lineCounted = true;
