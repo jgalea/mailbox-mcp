@@ -245,16 +245,20 @@ function unescapeCss(text: string): string {
 
 /** Works out a calculation for a font size, a root font size and the size that percentages are of. */
 type Calc = (em: number, rem: number, full: number) => number;
+type Span = [low: number, high: number];
+/** The same for every size percentages may be of and every screen in a span. */
+type SpanCalc = (em: number, rem: number, full: Span, screen: Span) => Span;
 type Length = {
   n: number;
   unit: string;
   calc?: Calc;
+  span?: SpanCalc;
   /** Without a unit, which only some documents may leave out. In the others a client ignores it. */
   loose?: boolean;
 };
 /** What a calculation gives. A percentage can be added to a length, and a plain number to neither. */
 type Kind = "number" | "length" | "percentage" | "mixed";
-type Term = { calc: Calc; kind: Kind };
+type Term = { calc: Calc; span: SpanCalc; kind: Kind };
 
 // Mail is judged on a desktop screen in these sizes, in light colours.
 const SCREEN = { width: [801, 2560], height: [500, 1600] };
@@ -270,7 +274,7 @@ function parseNumeric(v: string): (Length & { kind: Kind }) | undefined {
   const [, calculated, number, unit] = m;
   if (!(unit === "rem" || Object.hasOwn(PX_PER_UNIT, unit) || Object.hasOwn(EM_PER_UNIT, unit))) return undefined;
   const n = finite(Number(number));
-  if (calculated && !unit) return { n, unit: "calc", calc: () => n, kind: "number" };
+  if (calculated && !unit) return { n, unit: "calc", calc: () => n, span: () => [n, n], kind: "number" };
   return { n, unit, kind: unit === "%" ? "percentage" : unit ? "length" : "number" };
 }
 
@@ -295,21 +299,37 @@ const MATH = /^(?:(?:-webkit-)?calc|min|max|clamp)\(/;
 const MATH_TOKEN = /(?:[+-](?=[\d.]))?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[a-z%]*|(?:-webkit-)?[a-z]*\(|[-+*/,)]/g;
 
 function parseMath(v: string): Term | undefined {
-  const tokens = (v.length <= 1000 && v.match(MATH_TOKEN)) || [];
+  const tokens = (v.length <= 200 && v.match(MATH_TOKEN)) || [];
   if (tokens.join("") !== v.replace(/ /g, "")) return undefined;
-  const invalid: Term = { calc: () => NaN, kind: "number" };
+  const invalid: Term = { calc: () => NaN, span: () => [NaN, NaN], kind: "number" };
   let at = 0;
-  const combine = (terms: Term[], calc: Calc): Term => {
+  /** Of terms it grows with. */
+  const combine = (terms: Term[], work: (...values: number[]) => number): Term => {
     const kinds = new Set(terms.map(({ kind }) => kind));
-    if (kinds.size === 1) return { calc, kind: terms[0].kind };
-    return kinds.has("number") ? invalid : { calc, kind: "mixed" };
+    if (kinds.size > 1 && kinds.has("number")) return invalid;
+    return {
+      calc: (...sizes) => work(...terms.map(({ calc }) => calc(...sizes))),
+      span: (...sizes) => {
+        const spans = terms.map(({ span }) => span(...sizes));
+        return [work(...spans.map(([low]) => low)), work(...spans.map(([, high]) => high))];
+      },
+      kind: kinds.size === 1 ? terms[0].kind : "mixed",
+    };
   };
+  const negative = ({ calc, span, kind }: Term): Term => ({
+    calc: (...sizes) => -calc(...sizes),
+    span: (...sizes) => {
+      const [low, high] = span(...sizes);
+      return [-high, -low];
+    },
+    kind,
+  });
   const sum = (): Term => {
     let left = product();
     while (tokens[at] === "+" || tokens[at] === "-") {
-      const sign = tokens[at++] === "+" ? 1 : -1;
-      const [a, b] = [left, product()];
-      left = combine([a, b], (...sizes) => a.calc(...sizes) + sign * b.calc(...sizes));
+      const adds = tokens[at++] === "+";
+      const next = product();
+      left = combine([left, adds ? next : negative(next)], (a, b) => a + b);
     }
     return left;
   };
@@ -319,7 +339,17 @@ function parseMath(v: string): Term | undefined {
       const divides = tokens[at++] === "/";
       const [a, b] = [left, value()];
       if (b.kind !== "number" && (divides || a.kind !== "number")) left = invalid;
-      else left = { calc: (...sizes) => (divides ? a.calc(...sizes) / b.calc(...sizes) : a.calc(...sizes) * b.calc(...sizes)), kind: a.kind === "number" ? b.kind : a.kind };
+      else {
+        const work = (x: number, y: number) => (divides ? x / y : x * y);
+        left = {
+          calc: (...sizes) => work(a.calc(...sizes), b.calc(...sizes)),
+          span: (...sizes) => {
+            const ends = a.span(...sizes).flatMap((x) => b.span(...sizes).map((y) => work(x, y)));
+            return [Math.min(...ends), Math.max(...ends)];
+          },
+          kind: a.kind === "number" ? b.kind : a.kind,
+        };
+      }
     }
     return left;
   };
@@ -327,7 +357,7 @@ function parseMath(v: string): Term | undefined {
     const token = tokens[at++] ?? "";
     if (!token.endsWith("(")) {
       const length = parseNumeric(token);
-      return length ? { calc: (...sizes) => toPx(length, ...sizes), kind: length.kind } : invalid;
+      return length ? { calc: (...sizes) => toPx(length, ...sizes), span: (...sizes) => toSpan(length, ...sizes), kind: length.kind } : invalid;
     }
     const args = [sum()];
     while (tokens[at] === ",") {
@@ -341,9 +371,9 @@ function parseMath(v: string): Term | undefined {
       case "(":
       case "-webkit-calc(":
       case "calc(": return args.length === 1 ? args[0] : invalid;
-      case "min(": return combine(args, (...sizes) => Math.min(...args.map(({ calc }) => calc(...sizes))));
-      case "max(": return combine(args, (...sizes) => Math.max(...args.map(({ calc }) => calc(...sizes))));
-      case "clamp(": return args.length === 3 ? combine(args, (...sizes) => Math.max(args[0].calc(...sizes), Math.min(args[1].calc(...sizes), args[2].calc(...sizes)))) : invalid;
+      case "min(": return combine(args, Math.min);
+      case "max(": return combine(args, Math.max);
+      case "clamp(": return args.length === 3 ? combine(args, (least, size, most) => Math.max(least, Math.min(size, most))) : invalid;
       default: return invalid;
     }
   };
@@ -358,9 +388,46 @@ function toPx({ n, unit, calc }: Length, em: number, rem: number, full = em): nu
   return n * (PX_PER_UNIT[unit] ?? EM_PER_UNIT[unit] * em);
 }
 
+/** In a calculation, what depends on the screen does so on all of them. */
+function toSpan(length: Length, em: number, rem: number, full: Span, screen: Span): Span {
+  if (length.span) return length.span(em, rem, full, screen);
+  const of = /^v/.test(length.unit) ? screen : length.unit === "%" ? full : undefined;
+  if (!of) return [toPx(length, em, rem), toPx(length, em, rem)];
+  const [a, b] = of.map((size) => (length.n * size) / 100);
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+const WIDTHS = [0, 300, 480, 768, 1000, 1200, 1400, 1600, 1800, 2000, 2400, 3000, 4000];
+const SCREENS = WIDTHS.slice(1).map((width, i): Span => [WIDTHS[i], width]);
+/** The least and most a calculation gives on any screen, without the narrowest for "least", and whether it can be wider than the screen. */
+type Extremes = { low: number; least: number; high: number; far: boolean };
+const knownExtremes = new WeakMap<Length, Map<string, Extremes>>();
+/** Mail sets text in a few sizes. A calculation that meets more of them than this may give anything. */
+const MAX_TEXT_SIZES = 50;
+const ANYTHING: Extremes = { low: -1e6, least: -1e6, high: 1e6, far: true };
+
+function extremes(length: Length, em: number, rem: number): Extremes {
+  const known = knownExtremes.get(length) ?? new Map<string, Extremes>();
+  knownExtremes.set(length, known);
+  const sizes = em + " " + rem;
+  if (known.has(sizes) || known.size >= MAX_TEXT_SIZES) return known.get(sizes) ?? ANYTHING;
+  const spans = SCREENS.map((screen) => toSpan(length, em, rem, screen, [Math.max(300, screen[0]), screen[1]]).map((n) => finite(n || 0)) as Span);
+  const lows = spans.map(([low]) => low);
+  const found = {
+    low: Math.min(...lows), least: Math.min(...lows.slice(1)), high: Math.max(...spans.map(([, high]) => high)),
+    far: spans.some(([, high], i) => high >= Math.max(999, SCREENS[i][1])),
+  };
+  known.set(sizes, found);
+  return found;
+}
+
 type BoxProp =
   | "height" | "maxHeight" | "minHeight" | "width" | "maxWidth" | "minWidth" | "left" | "top" | "right" | "bottom" | "textIndent"
-  | "marginLeft" | "marginTop" | "marginRight" | "marginBottom" | "paddingLeft" | "paddingTop" | "paddingRight" | "paddingBottom";
+  | "marginLeft" | "marginTop" | "marginRight" | "marginBottom" | "paddingLeft" | "paddingTop" | "paddingRight" | "paddingBottom"
+  | MoveProp;
+/** How far a transform moves an element, where percentages are of its own size. */
+type MoveProp = "transformX" | "transformY" | "translateX" | "translateY";
+const MOVES = ["transformX", "transformY", "translateX", "translateY"] as const;
 const BOX_PROPS = new Map(words(
   "height max-height min-height width max-width min-width left top right bottom text-indent " +
   "margin-left margin-top margin-right margin-bottom padding-left padding-top padding-right padding-bottom",
@@ -720,12 +787,18 @@ function setProperty(name: string, v: string, set: Setter): void {
       if (!effect) return set("doubtful", true);
       if (movesFar(effect.moves)) set("doubtful", true);
       set("transformedAway", effect.moves.some((n) => n <= OFF_SCREEN));
+      const [x, y] = transformLengths(v, effect.moves);
+      set("transformX", x);
+      set("transformY", y);
       return set("transformScale", effect.scale);
     }
     case "translate": {
       const moves = v === "none" || defaulting ? [0] : splitTopLevel(v, " ").map(distance);
       if (moves.length > 3 || !allKnown(moves)) return set("doubtful", true);
       if (movesFar(moves)) set("doubtful", true);
+      const [x, y = null] = v === "none" || defaulting ? [null] : splitTopLevel(v, " ").map((part) => parseLength(part)!);
+      set("translateX", x);
+      set("translateY", y);
       return set("movedAway", moves.slice(0, 2).some((n) => n <= OFF_SCREEN));
     }
     case "scale": {
@@ -793,6 +866,19 @@ function clampToOne(n: number): number {
 
 function allKnown(values: Array<number | undefined>): values is number[] {
   return values.every((value) => value !== undefined);
+}
+
+/** As lengths, because the size of the text and the screen may count. */
+function transformLengths(v: string, moves: number[]): Array<Length | null> {
+  const [first, ...more] = cssFunctions(v) ?? [];
+  const [, axis] = /^translate(x|y|3d|)$/.exec(first?.[0] ?? "") ?? [];
+  if (axis !== undefined && !more.length) {
+    const lengths = splitTopLevel(first[1], ",").map((part) => parseLength(part) ?? null);
+    return axis === "y" ? [null, lengths[0]] : [lengths[0], lengths[1] ?? null];
+  }
+  // Not worth working out for one transform among several.
+  const loose = /\d(?:r?em|ex|ch|v[a-z]+|%)|\b(?:min|max|clamp)\(/.test(v) && /translate/.test(v);
+  return moves.map((n) => ({ n: loose ? Math.min(n, n * 4, -1) : n, unit: "px" }));
 }
 
 function distance(v: string): number | undefined {
@@ -1036,11 +1122,15 @@ function couldHide(declared: Declared, parent: Style): boolean {
 
 /** Whether a margin is one that moves what comes after the element. */
 function pullsBack(margin?: Length | null): margin is Length {
-  return !!margin && (!!margin.calc || toPx(margin, 16, 16, 600) <= OVERLAP);
+  return !!margin && (!!margin.calc || margin.n < 0);
 }
 
 function displaces(offset?: Length | null): boolean {
-  return !!offset && (!!offset.calc || Math.abs(toPx(offset, 16, 16, 600)) >= -OVERLAP);
+  return !!offset && (!!offset.calc || offset.n !== 0);
+}
+
+function movesBack(move?: Length | null): boolean {
+  return !!move && (!!move.calc || move.n < 0);
 }
 
 function pushesInward(declared: Declared): boolean {
@@ -1060,7 +1150,8 @@ function worstCase(declared: Declared): Declared {
   if (declared.clipsOverflow?.value) assume("clipsOverflow", true);
   if (declared.position) assume("position", "absolute");
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) assume(side, declared[side]!.value);
-  if (OFFSETS.some((side) => displaces(declared[side]?.value))) assume("doubtful", true);
+  if (OFFSETS.some((side) => displaces(declared[side]?.value)) || MOVES.some((prop) => movesBack(declared[prop]?.value))) assume("doubtful", true);
+  if ([...BOX_PROPS.values(), "fontSize" as const, "lineHeight" as const].some((prop) => declared[prop]?.value?.calc)) assume("doubtful", true);
   if (pushesInward(declared)) assume("mayPush", true);
   if (declared.floats?.value) assume("floats", true);
   if (declared.display && declared.display.value !== "none") assume("doubtfulBox", { display: { value: "flex", rank: 0 } });
@@ -1076,8 +1167,10 @@ function doubtfulCase(declared: Declared): Declared {
   const box: Declared = { ...declared.doubtfulBox?.value };
   for (const prop of ["width", "maxWidth", "height", "maxHeight"] as const) {
     const length = declared[prop]?.value;
-    if (length && toPx(length, 16, 16, 600) <= 1) box[prop] = { value: length, rank: 0 };
+    if (length && (length.calc || toPx(length, 16, 16, 600) <= 1)) box[prop] = { value: length, rank: 0 };
   }
+  for (const prop of MOVES) if (movesBack(declared[prop]?.value)) box[prop] = declared[prop];
+  for (const prop of ["fontSize", "lineHeight", "textIndent"] as const) if (declared[prop]?.value?.calc) Object.assign(box, { [prop]: declared[prop] });
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) box[side] = declared[side];
   for (const side of OFFSETS) if (displaces(declared[side]?.value)) box[side] = declared[side];
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
@@ -1290,6 +1383,17 @@ interface Style {
   pull: number;
   /** How far it and what surrounds it move to the left and up, zero or less. */
   shiftX: number;
+  /** The same as "pull" and "shiftY", upwards only and in full. */
+  lift: number;
+  rise: number;
+  /** Whether the text in it is sure to push down what comes after it. */
+  roomy: boolean;
+  /** Certain room above what it holds. */
+  padding: number;
+  /** Where its content stands next to that of what comes before it. */
+  stacks: "below" | "beside" | "never";
+  /** Placed against something else than what comes before it. */
+  anchored: boolean;
   shiftY: number;
   /** Margins inside it do not move what comes after it. */
   contains: boolean;
@@ -1302,7 +1406,7 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, contains: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, lift: 0, rise: 0, roomy: true, padding: 0, stacks: "below", anchored: false, contains: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
@@ -1310,6 +1414,8 @@ const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: 
 const OFF_SCREEN = -999;
 /** Far enough to be off the screen when little comes before it. */
 const MAYBE_OFF_SCREEN = -100;
+/** How high a line is at least, in the size of its text. */
+const LINE = 1.15;
 /** Smaller moves are overlaps, as designs use them, so they count for half. */
 const OVERLAP = -50;
 const countMove = (move: number): number => Math.min(0, move <= OVERLAP ? move : move / 2);
@@ -1321,17 +1427,27 @@ function textPaint(style: Style): Paint | null {
 }
 
 function computeStyle(parent: Style, tag: string, declared: Declared): Style {
-  if (!Object.keys(declared).length) return parent.blockifies || parent.mayBlockify || parent.pull || parent.contains ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, contains: parent.blockifies || CELL_ELEMENTS.has(tag) } : parent;
+  if (!Object.keys(declared).length) {
+    const contains = parent.blockifies || CELL_ELEMENTS.has(tag);
+    return parent.blockifies || parent.mayBlockify || parent.pull || parent.lift || parent.padding || parent.anchored || parent.contains || contains
+      ? { ...parent, blockifies: false, mayBlockify: false, pull: 0, lift: 0, padding: 0, anchored: false, contains, stacks: contains || parent.mayBlockify ? "beside" : "below" }
+      : parent;
+  }
   const get = <K extends keyof Props>(prop: K) => declared[prop]?.value as Props[K] | undefined;
   const style: Style = { ...parent };
 
   style.fontSize = Math.max(0, Math.min(10_000, toPx(get("fontSize") ?? FONT_SIZES.inherit, parent.fontSize, parent.rootFontSize)));
   if (tag === "html") style.rootFontSize = style.fontSize;
   // Percentages are of a size we do not know, so take 600px, a usual width for mail.
-  const px = (prop: BoxProp, missing = 0, full = 600) => {
+  const px = (prop: BoxProp, missing = 0, full: number | "least" | "high" = 600) => {
     const length = get(prop);
-    return length ? toPx(length, style.fontSize, style.rootFontSize, full) : missing;
+    if (!length) return missing;
+    if (typeof full === "number") return toPx(length, style.fontSize, style.rootFontSize, full);
+    return length.calc ? extremes(length, style.fontSize, style.rootFontSize)[full] : toPx(length, style.fontSize, style.rootFontSize, full === "least" ? 300 : 1200);
   };
+  /** The least that the size of the text or its lines comes to on any screen. */
+  const smallest = (length?: Length | null, em = style.fontSize) => (length?.span ? length.span(em, style.rootFontSize, [em, em], [300, 4000])[0] : Infinity);
+  style.doubtful ||= smallest(get("fontSize"), parent.fontSize) <= UNREADABLE_FONT_PX;
   style.opacity = parent.opacity * (get("opacity") ?? 1) * (get("filterOpacity") ?? 1);
   style.invisible = get("invisible") ?? parent.invisible;
   style.preserve = get("preserve") ?? parent.preserve;
@@ -1349,12 +1465,12 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const grows = (CELL_ELEMENTS.has(tag) || TABLE_PARTS.has(tag)) && (tablePart || /^(?:inline-)?table$/.test(ownDisplay) || (tag === "table" && ownDisplay === "revert"));
   const clips = !!get("clipsOverflow") && !grows;
   // A percentage height has nothing to be a percentage of, so only zero counts.
-  const tall = (prop: BoxProp, missing: number, full?: number) => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing, full));
-  const heightIn = (full?: number) => Math.max(Math.min(tall("height", Infinity, full), tall("maxHeight", Infinity, full)), tall("minHeight", 0, full));
-  const widthIn = (full: number, auto = Infinity) => Math.max(Math.min(px("width", auto, full), px("maxWidth", Infinity, full)), px("minWidth", 0, full));
+  const tall = (prop: BoxProp, missing: number, full?: number | "least" | "high") => (get(prop)?.unit === "%" && get(prop)!.n ? missing : px(prop, missing, full));
+  const heightIn = (full?: number | "least" | "high") => Math.max(Math.min(tall("height", Infinity, full), tall("maxHeight", Infinity, full)), tall("minHeight", 0, full));
+  const widthIn = (full: number | "least" | "high", auto = Infinity) => Math.max(Math.min(px("width", auto, full), px("maxWidth", Infinity, full)), px("minWidth", 0, full));
   // A calculation can give nothing on one screen and enough on another.
-  const heights = [300, 1200].map((full) => heightIn(full) + px("paddingBottom"));
-  const widths = [300, 1200].map((full) => widthIn(full) + px("paddingRight"));
+  const heights = (["least", "high"] as const).map((full) => heightIn(full) + px("paddingBottom"));
+  const widths = (["least", "high"] as const).map((full) => widthIn(full) + px("paddingRight"));
   // The text starts after the top and left padding, so only the other two leave room for it.
   const cell = grows && !outOfFlow && CELL_ELEMENTS.has(tag);
   // Sizes and moves do nothing to an inline element, unless what surrounds it makes it a block.
@@ -1394,9 +1510,9 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   style.recolored ||= !!get("recolored");
   const narrow = parent.zeroWidth && !outOfFlow;
   const cellGone = cell && get("maxWidth") !== undefined && px("maxWidth", Infinity) <= 0;
-  style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : Math.min(widthIn(300), widthIn(1200))) <= NARROW;
-  style.zeroHeight = !grows && (!inline || asBlock) && heightIn() <= 4;
-  const fixedHeight = Math.max(Math.min(tall("height", 0), tall("maxHeight", Infinity)), tall("minHeight", 0));
+  style.zeroWidth = cellGone || !grows && (narrow ? widthIn(0, 0) : widthIn("least")) <= NARROW;
+  style.zeroHeight = !grows && (!inline || asBlock) && heightIn("least") <= 4;
+  const fixedHeight = Math.max(Math.min(tall("height", 0, "least"), tall("maxHeight", Infinity, "least")), tall("minHeight", 0, "least"));
   style.clipped = !grows && !inline && fixedHeight >= 16 ? false : clips || parent.clipped;
   const sliver = Math.min(...heights) <= 4 || Math.min(...widths) <= NARROW ||
     (["height", "maxHeight"] as const).some((prop) => get(prop)?.unit === "%" && (get(prop)!.n < 5 || parent.zeroHeight));
@@ -1407,26 +1523,36 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
   const lineHeight = get("lineHeight");
   if (lineHeight !== undefined) {
     style.flat = !!lineHeight && (lineHeight.unit || lineHeight.calc ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) <= style.fontSize * 0.3;
+    style.flat ||= smallest(lineHeight) <= style.fontSize * 0.3;
     // It may be that of the parent after all.
     style.flat ||= !!lineHeight?.loose && parent.flat;
   }
   // Pushed out on the other side, it may be clipped there or need scrolling.
   const pushes = ["textIndent", "marginLeft", "marginTop", "paddingLeft", "paddingTop", ...(outOfFlow || position === "relative" ? ["left", "top"] as const : [])] as const;
-  style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (get(prop)?.unit === "%" && get(prop)!.n >= 100)) ||
+  const textIndent = get("textIndent");
+  style.doubtful ||= !!textIndent?.calc && extremes(textIndent, style.fontSize, style.rootFontSize).low <= MAYBE_OFF_SCREEN;
+  style.doubtful ||= pushes.some((prop) => px(prop) >= -OFF_SCREEN || (!!get(prop)?.calc && extremes(get(prop)!, style.fontSize, style.rootFontSize).far) || (get(prop)?.unit === "%" && get(prop)!.n >= 100)) ||
     px("marginLeft") + px("paddingLeft") >= -OFF_SCREEN || px("marginTop") + px("paddingTop") >= -OFF_SCREEN ||
     ((outOfFlow || position === "relative") && (["right", "bottom"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n <= -100));
   style.absent ||= ownDisplay === "none";
   style.contains = asBlock || (!!get("clipsOverflow") && !inline && !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay)) || tag === "table" || (CELL_ELEMENTS.has(tag) && tablePart) || /(?:flex|grid|box|table|table-cell|table-caption|inline-block|flow-root)$/.test(ownDisplay);
   // Room only makes up for a margin when its size is certain.
   const certain = (prop: BoxProp) => !(get(prop)?.calc || get(prop)?.loose || get(prop)?.unit === "%");
-  const onScreens = (prop: BoxProp) => [0, 300, 1200].map((full) => px(prop, 0, full));
+  const onScreens = (prop: BoxProp) => {
+    const length = get(prop);
+    if (!length?.calc) return [px(prop, 0, 0), px(prop, 0, 1200)];
+    const { low, high } = extremes(length, style.fontSize, style.rootFontSize);
+    return [low, high];
+  };
   const spare = (prop: BoxProp) => (certain(prop) ? px(prop) : Math.min(0, ...onScreens(prop)));
   const room = (["height", "maxHeight", "minHeight"] as const).every(certain) ? Math.max(Math.min(px("height"), px("maxHeight", Infinity)), px("minHeight")) : 0;
   const pullY = spare("marginTop") + spare("paddingTop") + spare("marginBottom") + spare("paddingBottom") + room;
   const pullX = spare("marginLeft") + spare("paddingLeft") + spare("marginRight") + spare("paddingRight");
   const inRow = parent.blockifies || parent.mayBlockify || inline || /^(?:-webkit-)?inline|^(?:initial|unset|inherit|ruby)/.test(ownDisplay);
   const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !((parent.blockifies || parent.mayBlockify) && !outOfFlow)) || ownDisplay === "contents";
-  style.pull = still ? 0 : countMove(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
+  const upwards = still || (inline && !parent.blockifies && !parent.mayBlockify) ? 0 : pullY;
+  style.pull = still ? 0 : countMove(Math.min(upwards, inRow ? pullX : 0));
+  style.lift = Math.min(0, upwards);
   // Small moves add up from one element to the next.
   const most = (prop: BoxProp) => Math.max(...onScreens(prop));
   const shift = (own: number, start: BoxProp, end: BoxProp, margin: BoxProp, padding: BoxProp) => {
@@ -1437,8 +1563,20 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     const wins = start === "top" && get(start) && certain(start);
     return own + Math.min(spare(start), wins ? 0 : -most(end));
   };
-  style.shiftX += countMove(shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
-  style.shiftY += countMove(shift(tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop"), "top", "bottom", "marginBottom", "paddingBottom"));
+  // Of its own size, we only know that a line is as high as its text, and that few are wider than twice this.
+  const move = (props: readonly MoveProp[], full: number) =>
+    unscaled ? 0 : props.reduce((sum, prop) => sum + (certain(prop) ? px(prop) : get(prop)!.calc ? Math.min(0, ...onScreens(prop)) : Math.min(0, px(prop, 0, full))), 0);
+  style.shiftX += countMove(move(["transformX", "translateX"], 120) + shift(tablePart ? 0 : spare("marginLeft") + spare("paddingLeft"), "left", "right", "marginRight", "paddingRight"));
+  const ownTop = tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop");
+  const down = shift(ownTop, "top", "bottom", "marginBottom", "paddingBottom");
+  style.shiftY += countMove(move(["transformY", "translateY"], 120) + down);
+  style.rise += Math.min(0, move(["transformY", "translateY"], style.fontSize * LINE) + (outOfFlow && get("top") && certain("top") ? ownTop + px("top") : down));
+  // What it holds takes no room for certain in a box of a given height, or when its lines are lower than its text or beside each other.
+  style.roomy &&= !get("height") && !get("maxHeight") && !(lineHeight && (lineHeight.calc || (lineHeight.unit ? toPx(lineHeight, style.fontSize, style.rootFontSize) : lineHeight.n * style.fontSize) < Math.min(16, style.fontSize))) &&
+    !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay) && !get("doubtfulBox");
+  style.padding = style.roomy && !inline && (!tablePart || CELL_ELEMENTS.has(tag)) ? Math.max(0, Math.max(0, spare("paddingTop")) + Math.min(0, tablePart ? 0 : spare("marginTop"))) : 0;
+  style.stacks = outOfFlow || !!get("floats") || /^(?:-webkit-)?inline/.test(ownDisplay) ? "never" : parent.blockifies || parent.mayBlockify || (tablePart && CELL_ELEMENTS.has(tag)) || ownDisplay === "table-cell" ? "beside" : "below";
+  style.anchored = outOfFlow && !!(get("top") || get("bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth) || (outOfFlow && !!get("mayPush"));
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
@@ -1454,6 +1592,11 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.pull = Math.min(style.pull, worst.pull);
     style.shiftX = Math.min(style.shiftX, worst.shiftX);
     style.shiftY = Math.min(style.shiftY, worst.shiftY);
+    style.lift = Math.min(style.lift, worst.lift);
+    style.rise = Math.min(style.rise, worst.rise);
+    style.roomy &&= worst.roomy;
+    if (worst.stacks !== "below") style.stacks = "never";
+    style.anchored ||= worst.anchored;
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
 
@@ -1494,8 +1637,25 @@ function matchesBackground(style: Style, paint = textPaint(style), background = 
 }
 
 /** For text that is not hidden for certain, after elements that pull it so far. */
-function mayBeHidden(style: Style, pull = 0): boolean {
-  if (pull + Math.min(style.shiftX + Math.min(0, style.indent), style.shiftY) <= MAYBE_OFF_SCREEN) return true;
+/** What the same margins move, and how much certainly stands above what comes next. */
+interface Flow {
+  pull: number;
+  lift: number;
+  above: number;
+  /** What stood above it where it began. */
+  base: number;
+}
+
+const newFlow = (): Flow => ({ pull: 0, lift: 0, above: 0, base: 0 });
+
+/** Whether something this high may be above the top of the page. */
+function aboveThePage(style: Style, { lift, above }: Flow, height: number): boolean {
+  return lift + style.rise < 0 && above + lift + style.rise <= -height;
+}
+
+function mayBeHidden(style: Style, flow?: Flow): boolean {
+  if (flow && aboveThePage(style, flow, style.fontSize * LINE)) return true;
+  if ((flow?.pull ?? 0) + Math.min(style.shiftX + Math.min(0, style.indent), style.shiftY) <= MAYBE_OFF_SCREEN) return true;
   if (style.flat && style.clipped) return true;
   // Some clients leave out what enlarges it.
   if (style.fontSize * Math.min(1, style.worstScale) <= UNREADABLE_FONT_PX) return true;
@@ -1706,7 +1866,9 @@ interface OpenElement {
   /** How much text had been shown before it. */
   shownBefore: number;
   /** Shared by all elements that the same margins move. */
-  flow: { pull: number };
+  flow: Flow;
+  /** What stood above its content where it began. */
+  start: number;
 }
 
 // Caps the work hostile markup could make quadratic: matching selectors and
@@ -1840,7 +2002,7 @@ export function htmlToVisibleText(html: string): VisibleText {
     const previous = parent?.lastChild;
     const id = attrs.get("id");
     const classes = new Set((attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
-    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous, shownBefore: shownChars, flow: { pull: 0 } };
+    const el: OpenElement = { tag, id, classes, attrs, keys: [tag], declared: {}, style: PAGE_STYLE, firstChild: !previous, shownBefore: shownChars, flow: newFlow(), start: 0 };
     if (sheet.usesSiblings) el.previous = previous;
     if (parent && (previous || parent.tag !== "body" || !METADATA.has(tag))) parent.lastChild = el;
     for (const [key, tags] of GROUPS) if (tags.has(tag)) el.keys.push(key);
@@ -1861,17 +2023,31 @@ export function htmlToVisibleText(html: string): VisibleText {
       else openAt.set(key, [stack.length]);
     }
     el.open = true;
-    const flow = stack.at(-1)?.flow ?? { pull: 0 };
-    el.flow = el.style.contains ? { pull: flow.pull } : flow;
+    if (el.tag === "table" && /^(?:left|right)$/i.test(el.attrs.get("align")?.trim() ?? "")) el.style = { ...el.style, contains: true, stacks: "never" };
+    const flow = stack.at(-1)?.flow ?? newFlow();
+    const above = el.style.anchored ? 0 : flow.above;
+    el.flow = el.style.contains ? { ...flow, above, base: above } : flow;
+    el.flow.above += el.style.padding;
+    el.start = el.flow.above;
     stack.push(el);
+  };
+
+  const leave = (el: OpenElement, { flow, start }: OpenElement) => {
+    flow.pull += el.style.pull;
+    flow.lift += el.style.lift;
+    if (el.flow === flow || el.style.stacks === "never" || el.style.gone) return;
+    // Only the highest of what stands side by side counts.
+    const room = el.flow.above - el.flow.base;
+    flow.above = el.style.stacks === "beside" ? Math.max(flow.above, start + room) : flow.above + room;
   };
 
   const truncate = (depth: number): OpenElement[] => {
     const removed = stack.splice(depth);
-    for (const [i, el] of removed.entries()) {
+    // From the inside out, so that each has all that it holds.
+    for (const [i, el] of [...removed.entries()].reverse()) {
       el.open = false;
       const parent = removed[i - 1] ?? stack.at(-1);
-      if (parent) parent.flow.pull += el.style.pull;
+      if (parent) leave(el, parent);
       for (const key of el.keys) openAt.get(key)!.pop();
     }
     for (let i = removed.length - 1; i >= 0; i--) if (removed[i].marksFormatting) while (formatting.length && formatting.pop());
@@ -2034,25 +2210,39 @@ export function htmlToVisibleText(html: string): VisibleText {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (!complete || mayBeHidden(style, flow.pull) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
+    if (!complete || mayBeHidden(style, flow) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
+    // Each line counts once, whatever its size.
+    else if (style.roomy && (breaks || !out.length) && raw.trim()) flow.above += Math.min(16, style.fontSize);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
     shownChars += visibleLength(raw);
   };
 
-  const emitImage = ({ attrs, declared, style }: OpenElement) => {
+  const emitImage = (el: OpenElement) => {
+    const { attrs, declared, style } = el;
+    const parent = stack[stack.length - 1];
+    const height = declared.height?.value ?? parseLength((attrs.get("height") ?? "").trim());
+    const known = height && !height.calc && height.unit !== "%" && !height.loose && !declared.maxHeight && !declared.doubtfulBox ? toPx(height, style.fontSize, style.rootFontSize) : 0;
+    if (known && parent.style.roomy && attrs.get("src") && !textHidden(style) && !mayBeHidden(style, parent.flow)) {
+      el.flow.above = known;
+      if (style.stacks === "below" && !/^(?:block|flex|grid|table)$/.test(declared.display?.value ?? "")) el.style = { ...style, stacks: "beside" };
+    }
     const alt = collapse(attrs.get("alt") ?? "").trim();
     if (!alt) return;
     const tiny = (["width", "height"] as const).some((side) => {
       const size = declared[side]?.value ?? parseLength((attrs.get(side) ?? "").trim());
       return !!size && toPx(size, 16, 16, 600) * Math.min(1, style.scale) <= 1;
     });
+    const varies = (["width", "height", "maxWidth", "maxHeight"] as const).some((side) => {
+      const size = declared[side]?.value;
+      return !!size?.calc && extremes(size, style.fontSize, style.rootFontSize).least <= 1;
+    });
     if (tiny) {
       hiddenChars += alt.length;
       return;
     }
-    if (style.doubtful || stack[stack.length - 1].flow.pull + Math.min(style.shiftX, style.shiftY) <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
+    if (style.doubtful || varies || aboveThePage(style, parent.flow, known || style.fontSize * LINE) || parent.flow.pull + Math.min(style.shiftX, style.shiftY) <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
     write("[image: " + alt + "]");
   };
 
@@ -2072,7 +2262,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       }
     }
     if (VOID_ELEMENTS.has(tag)) {
-      stack[stack.length - 1].flow.pull += el.style.pull;
+      leave(el, stack[stack.length - 1]);
       return;
     }
     push(el);

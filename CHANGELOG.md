@@ -3,7 +3,9 @@
 ## Unreleased
 
 ### Fixed
-- HTML conversion warns about text that the margins of what comes before it may pull off the page, and about text moved up or aside by 100px or more.
+- HTML conversion warns about text that the margins of what comes before it may pull off the page, and about text moved up or aside by 100px or more, also in several small steps or by a `transform`.
+- It warns about the first lines of a message when they are moved up by the height of a line or more.
+- It warns about text that a `calc()`, `min()`, `max()` or `clamp()` hides at some screen widths only.
 - A `scale` or `zoom` that enlarges an element no longer hides that the text inside it is shrunk to nothing.
 
 ## 0.17.0 — 2026-12-29
