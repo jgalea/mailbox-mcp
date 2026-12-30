@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.1 — 2026-12-30
 
 ### Fixed
 - HTML conversion warns about text that the margins of what comes before it may pull off the page, and about text moved up or aside by 100px or more, also in several small steps or by a `transform`.
