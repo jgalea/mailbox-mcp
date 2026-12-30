@@ -1033,7 +1033,7 @@ function couldHide(declared: Declared, parent: Style): boolean {
 
 /** Whether a margin is one that moves what comes after the element. */
 function pullsBack(margin?: Length | null): margin is Length {
-  return !!margin && (!!margin.calc || toPx(margin, 16, 16, 600) <= -50);
+  return !!margin && (!!margin.calc || toPx(margin, 16, 16, 600) <= OVERLAP);
 }
 
 /** What a rule could do to an element, combined with whatever else is declared for it. */
@@ -1063,6 +1063,10 @@ function doubtfulCase(declared: Declared): Declared {
     if (length && toPx(length, 16, 16, 600) <= 1) box[prop] = { value: length, rank: 0 };
   }
   for (const side of MARGINS) if (pullsBack(declared[side]?.value)) box[side] = declared[side];
+  for (const side of ["left", "top", "right", "bottom"] as const) {
+    const length = declared[side]?.value;
+    if (length && (length.calc || Math.abs(toPx(length, 16, 16, 600)) >= -OVERLAP)) box[side] = declared[side];
+  }
   if (/^(?:absolute|fixed|relative)$/.test(declared.position?.value ?? "")) box.position = declared.position;
   if (declared.clipsOverflow?.value) box.clipsOverflow = declared.clipsOverflow;
   if (declared.floats?.value) box.floats = declared.floats;
@@ -1270,6 +1274,9 @@ interface Style {
   absent: boolean;
   /** How far its margins move what comes after it, zero or less. */
   pull: number;
+  /** How far it and what surrounds it move to the left and up, zero or less. */
+  shiftX: number;
+  shiftY: number;
   /** Margins inside it do not move what comes after it. */
   contains: boolean;
   doubtful: boolean;
@@ -1281,14 +1288,17 @@ interface Style {
 
 const PAGE_STYLE: Style = {
   gone: false, silent: false, invisible: false, opacity: 1, scale: 1, worstScale: 1, fontSize: 16, rootFontSize: 16, indent: 0,
-  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, contains: false,
+  color: BLACK, recolored: false, background: WHITE, covered: false, unresolvedColor: false, unresolvedFill: false, zeroWidth: false, zeroHeight: false, clipped: false, shrunk: false, flat: false, blockifies: false, mayBlockify: false, absent: false, pull: 0, shiftX: 0, shiftY: 0, contains: false,
   doubtful: false, preserve: false,
 };
 /** A style that any further step towards hiding text takes over the limit. */
 const NEARLY_HIDDEN: Style = { ...PAGE_STYLE, opacity: 0.2, fontSize: 4, color: null };
 const OFF_SCREEN = -999;
 /** Far enough to be off the screen when little comes before it. */
-const MAYBE_OFF_SCREEN = -200;
+const MAYBE_OFF_SCREEN = -100;
+/** Smaller moves are overlaps, as designs use them. */
+const OVERLAP = -50;
+const beyondOverlap = (move: number): number => (move <= OVERLAP ? move : 0);
 /** Too narrow for more than a letter or two. */
 const NARROW = 16;
 
@@ -1392,13 +1402,20 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     px("marginLeft") + px("paddingLeft") >= -OFF_SCREEN || px("marginTop") + px("paddingTop") >= -OFF_SCREEN ||
     ((outOfFlow || position === "relative") && (["right", "bottom"] as const).some((prop) => get(prop)?.unit === "%" && get(prop)!.n <= -100));
   style.absent ||= ownDisplay === "none";
-  style.contains = asBlock || !!get("clipsOverflow") || tag === "table" || (CELL_ELEMENTS.has(tag) && tablePart) || /(?:flex|grid|box|table|table-cell|table-caption|inline-block|flow-root)$/.test(ownDisplay);
-  const room = heightIn();
-  const pullY = margins[1] + px("marginBottom") + px("paddingBottom") + (room < Infinity ? room : 0);
-  const pullX = margins[0] + px("marginRight") + px("paddingRight");
+  style.contains = asBlock || (!!get("clipsOverflow") && !inline && !/^(?:inline|initial|unset|inherit|contents|inline flow|ruby|ruby-text)$/.test(ownDisplay)) || tag === "table" || (CELL_ELEMENTS.has(tag) && tablePart) || /(?:flex|grid|box|table|table-cell|table-caption|inline-block|flow-root)$/.test(ownDisplay);
+  // Room only makes up for a margin when its size is certain.
+  const certain = (prop: BoxProp) => !(get(prop)?.calc || get(prop)?.loose || get(prop)?.unit === "%");
+  const spare = (prop: BoxProp) => (certain(prop) ? px(prop) : Math.min(0, px(prop)));
+  const room = (["height", "maxHeight", "minHeight"] as const).every(certain) ? heightIn() : 0;
+  const pullY = spare("marginTop") + spare("paddingTop") + spare("marginBottom") + spare("paddingBottom") + (room < Infinity ? room : 0);
+  const pullX = spare("marginLeft") + spare("paddingLeft") + spare("marginRight") + spare("paddingRight");
   const inRow = parent.blockifies || parent.mayBlockify || inline || /^(?:-webkit-)?inline|^(?:initial|unset|inherit|ruby)/.test(ownDisplay);
-  const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !(parent.blockifies && !outOfFlow)) || ownDisplay === "contents";
-  style.pull = still ? 0 : Math.min(0, inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0);
+  const still = style.absent || tablePart || ((outOfFlow || !!get("floats")) && !((parent.blockifies || parent.mayBlockify) && !outOfFlow)) || ownDisplay === "contents";
+  style.pull = still ? 0 : beyondOverlap(Math.min(inline && !parent.blockifies && !parent.mayBlockify ? 0 : pullY, inRow ? pullX : 0));
+  // Small moves add up from one element to the next.
+  const shift = (start: BoxProp, end: BoxProp) => (position !== "relative" ? 0 : get(start) ? spare(start) : -px(end));
+  style.shiftX += beyondOverlap((tablePart ? 0 : spare("marginLeft") + spare("paddingLeft")) + shift("left", "right"));
+  style.shiftY += beyondOverlap((tablePart || (inline && !asBlock) ? 0 : spare("marginTop") + spare("paddingTop")) + shift("top", "bottom"));
   // What it holds may move along, or run off the side of a float that has no width.
   style.doubtful ||= style.pull <= MAYBE_OFF_SCREEN || (!!get("floats") && style.zeroWidth);
   const box = parent.mayBlockify && !asBlock ? { floats: { value: true, rank: 0 }, ...get("doubtfulBox") } : get("doubtfulBox");
@@ -1412,6 +1429,8 @@ function computeStyle(parent: Style, tag: string, declared: Declared): Style {
     style.flat ||= worst.flat;
     style.mayBlockify ||= worst.blockifies || worst.mayBlockify;
     style.pull = Math.min(style.pull, worst.pull);
+    style.shiftX = Math.min(style.shiftX, worst.shiftX);
+    style.shiftY = Math.min(style.shiftY, worst.shiftY);
     style.doubtful ||= worst.indent <= OFF_SCREEN || worst.fontSize * worst.scale <= UNREADABLE_FONT_PX;
   }
 
@@ -1451,8 +1470,9 @@ function matchesBackground(style: Style, paint = textPaint(style), background = 
   return !!paint && !!background && sameColor(over(paint, background)!, background);
 }
 
-/** For text that is not hidden for certain. */
-function mayBeHidden(style: Style): boolean {
+/** For text that is not hidden for certain, after elements that pull it so far. */
+function mayBeHidden(style: Style, pull = 0): boolean {
+  if (pull + Math.min(style.shiftX + Math.min(0, style.indent), style.shiftY) <= MAYBE_OFF_SCREEN) return true;
   if (style.flat && style.clipped) return true;
   // Some clients leave out what enlarges it.
   if (style.fontSize * Math.min(1, style.worstScale) <= UNREADABLE_FONT_PX) return true;
@@ -1991,7 +2011,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       if (!style.silent) hiddenChars += visibleLength(raw);
       return;
     }
-    if (!complete || flow.pull <= MAYBE_OFF_SCREEN || mayBeHidden(style) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
+    if (!complete || mayBeHidden(style, flow.pull) || (tag === "details" && !attrs.has("open"))) doubtfulChars += visibleLength(raw);
     const before = out.length;
     (style.preserve ? writePreserved : writeCollapsed)(decodeEntities(raw));
     if (out.length > before) textWrites++;
@@ -2009,7 +2029,7 @@ export function htmlToVisibleText(html: string): VisibleText {
       hiddenChars += alt.length;
       return;
     }
-    if (style.doubtful || stack[stack.length - 1].flow.pull <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
+    if (style.doubtful || stack[stack.length - 1].flow.pull + Math.min(style.shiftX, style.shiftY) <= MAYBE_OFF_SCREEN) doubtfulChars += alt.length;
     write("[image: " + alt + "]");
   };
 
