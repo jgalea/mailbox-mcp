@@ -1046,7 +1046,7 @@ function displaces(offset?: Length | null): boolean {
 function pushesInward(declared: Declared): boolean {
   return (["marginRight", "marginBottom", "paddingRight", "paddingBottom"] as const).some((prop) => {
     const length = declared[prop]?.value;
-    return !!length && (!!length.calc || toPx(length, 16, 16, 1200) >= -MAYBE_OFF_SCREEN);
+    return !!length && (!!length.calc || length.n > 0);
   });
 }
 
